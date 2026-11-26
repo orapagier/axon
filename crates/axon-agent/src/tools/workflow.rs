@@ -314,17 +314,11 @@ async fn gmail_trigger_fetch(config: &Value, state: &AppState) -> Result<Value, 
                 .cloned()
                 .unwrap_or_default();
 
-            // Enrich each row with full decoded + decomposed body, parsed sender
-            // and richer attachments. The "Download Attachments" toggle also saves
-            // every file locally and attaches the paths. Same shape as the poller.
-            let download = config
-                .get("gmail_download_attachments")
-                .and_then(|v| {
-                    v.as_bool()
-                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                })
-                .unwrap_or(false);
-            let emails = enrich_gmail_emails(state, emails, download).await;
+            // Enrich each row with the full decoded + decomposed body, parsed
+            // sender and (per the node's toggles) links, attachment metadata and
+            // saved attachment files. Same shape as the poller.
+            let emails =
+                enrich_gmail_emails(state, emails, GmailEnrichOptions::from_config(config)).await;
 
             // A manual "Execute Step" is normally a non-destructive test fetch
             // (like n8n's "Fetch Test Event"). But if the user explicitly enabled
@@ -371,14 +365,36 @@ async fn gmail_trigger_fetch(config: &Value, state: &AppState) -> Result<Value, 
     }
 }
 
+/// The trigger's per-email extras, mirroring the Gmail Tool node's toggles.
+#[derive(Clone, Copy)]
+struct GmailEnrichOptions {
+    include_links: bool,
+    include_attachments: bool,
+    download_attachments: bool,
+}
+
+impl GmailEnrichOptions {
+    fn from_config(config: &Value) -> Self {
+        Self {
+            include_links: cfg_bool(config, "gmail_extract_links").unwrap_or(true),
+            include_attachments: cfg_bool(config, "gmail_include_attachments").unwrap_or(true),
+            download_attachments: cfg_bool(config, "gmail_download_attachments").unwrap_or(false),
+        }
+    }
+}
+
 /// Turn lightweight `gmail_list` rows into the rich per-message objects the smart
 /// Gmail node promises: a full decoded + decomposed body (main text, signature,
 /// quoted reply thread), parsed sender, links/contacts and richer attachment
-/// metadata — via `gmail_get`. When `download` is set, also persist every
-/// attachment to local storage and attach the resulting `files` paths.
+/// metadata — via `gmail_get`. The toggles control link extraction, attachment
+/// metadata and saving attachments to local storage (`files`).
 /// Best-effort: an email whose detail fetch fails is passed through unchanged so
 /// the workflow still runs.
-async fn enrich_gmail_emails(state: &AppState, emails: Vec<Value>, download: bool) -> Vec<Value> {
+async fn enrich_gmail_emails(
+    state: &AppState,
+    emails: Vec<Value>,
+    opts: GmailEnrichOptions,
+) -> Vec<Value> {
     let mut enriched = Vec::with_capacity(emails.len());
     for email in emails {
         let id = email
@@ -390,7 +406,19 @@ async fn enrich_gmail_emails(state: &AppState, emails: Vec<Value>, download: boo
             enriched.push(email);
             continue;
         };
-        let mut full = match state.tools.run("gmail_get", json!({ "id": id })).await {
+        let full = match state
+            .tools
+            .run(
+                "gmail_get",
+                json!({
+                    "id": id,
+                    "include_links": opts.include_links,
+                    "include_attachments": opts.include_attachments,
+                    "download_attachments": opts.download_attachments,
+                }),
+            )
+            .await
+        {
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!("Gmail enrich: gmail_get failed for {}: {}", id, e);
@@ -398,25 +426,6 @@ async fn enrich_gmail_emails(state: &AppState, emails: Vec<Value>, download: boo
                 continue;
             }
         };
-        if download {
-            match state
-                .tools
-                .run(
-                    "gmail_download_all_attachments",
-                    json!({ "message_id": id }),
-                )
-                .await
-            {
-                Ok(res) => {
-                    if let (Some(obj), Some(files)) =
-                        (full.as_object_mut(), res.get("files").cloned())
-                    {
-                        obj.insert("files".to_string(), files);
-                    }
-                }
-                Err(e) => tracing::warn!("Gmail enrich: download failed for {}: {}", id, e),
-            }
-        }
         enriched.push(full);
     }
     enriched
@@ -537,9 +546,24 @@ pub(crate) fn cfg_usize(config: &Value, key: &str) -> Option<usize> {
     })
 }
 
+/// Parse a boolean from a config field that may arrive as a JSON bool or a
+/// string (the UI emits both depending on the widget).
+pub(crate) fn cfg_bool(config: &Value, key: &str) -> Option<bool> {
+    config.get(key).and_then(|v| match v {
+        Value::Bool(b) => Some(*b),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Some(true),
+            "false" | "0" | "no" | "off" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
 #[cfg(test)]
 mod cfg_usize_tests {
     use super::cfg_usize;
+    use super::{cfg_bool, GmailEnrichOptions};
     use serde_json::json;
 
     // Regression: rss.rs once read maxItems via a raw `.as_u64()`, which
@@ -562,6 +586,24 @@ mod cfg_usize_tests {
     fn missing_key_is_none() {
         let cfg = json!({});
         assert_eq!(cfg_usize(&cfg, "maxItems"), None);
+    }
+
+    #[test]
+    fn bools_parse_from_bools_and_strings() {
+        let cfg = json!({ "on": true, "off": "false", "yes": "yes", "junk": "maybe" });
+        assert_eq!(cfg_bool(&cfg, "on"), Some(true));
+        assert_eq!(cfg_bool(&cfg, "off"), Some(false));
+        assert_eq!(cfg_bool(&cfg, "yes"), Some(true));
+        assert_eq!(cfg_bool(&cfg, "junk"), None);
+        assert_eq!(cfg_bool(&cfg, "missing"), None);
+    }
+
+    #[test]
+    fn gmail_enrich_defaults_keep_existing_output() {
+        let opts = GmailEnrichOptions::from_config(&json!({}));
+        assert!(opts.include_links);
+        assert!(opts.include_attachments);
+        assert!(!opts.download_attachments);
     }
 }
 
@@ -4268,21 +4310,17 @@ async fn check_and_trigger_gmail(
     );
 
     // Enrich each new email with its full decoded + decomposed body (main text,
-    // signature, quoted thread), parsed sender and richer attachments. The
-    // "Download Attachments" toggle additionally saves every file locally and
-    // attaches the paths. Best-effort; `new_emails` (used below for mark-as-read)
-    // is left intact.
-    let download = trigger_config
-        .get("gmail_download_attachments")
-        .and_then(|v| {
-            v.as_bool()
-                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-        })
-        .unwrap_or(false);
+    // signature, quoted thread), parsed sender and — per the trigger's toggles —
+    // links, attachment metadata and saved attachment files. Best-effort;
+    // `new_emails` (used below for mark-as-read) is left intact.
     let new_owned: Vec<Value> = new_emails.iter().map(|e| (*e).clone()).collect();
     let enriched = axon_core::google_account::scoped(
         account.clone(),
-        enrich_gmail_emails(state, new_owned, download),
+        enrich_gmail_emails(
+            state,
+            new_owned,
+            GmailEnrichOptions::from_config(trigger_config),
+        ),
     )
     .await;
     let enriched_count = enriched.len();

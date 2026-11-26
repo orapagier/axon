@@ -452,12 +452,28 @@ export const NODE_TYPES = {
                 hint: 'Maximum number of new emails to process per poll cycle.',
             },
             {
+                displayName: 'Extract Links',
+                name: 'gmail_extract_links',
+                type: 'boolean',
+                default: true,
+                displayOptions: { show: { type: ['gmail'] } },
+                hint: 'Include every URL found in the message text and HTML in email.links[]. Turn off to skip link extraction.',
+            },
+            {
+                displayName: 'Include Attachments',
+                name: 'gmail_include_attachments',
+                type: 'boolean',
+                default: true,
+                displayOptions: { show: { type: ['gmail'] } },
+                hint: 'Include the attachments/images metadata on each email. Turn off when you only need the body.',
+            },
+            {
                 displayName: 'Download Attachments',
                 name: 'gmail_download_attachments',
                 type: 'boolean',
                 default: false,
                 displayOptions: { show: { type: ['gmail'] } },
-                hint: 'Save every attachment & inline image to data/files and attach their paths (email.files[]). The full decoded body, signature/quote split, parsed sender, links and contacts are always included on each email.',
+                hint: 'Save every attachment & inline image to data/files and attach their local paths (email.files[]). The full decoded body, signature/quote split, parsed sender and contacts are always included on each email.',
             },
             // ── RSS Trigger Fields ──
             {

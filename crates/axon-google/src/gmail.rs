@@ -10,6 +10,27 @@ use crate::auth::access_token;
 
 const BASE: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
 
+/// Which optional extras `get` should include. The body and its decomposition
+/// are always returned; link and attachment extraction can be switched off to
+/// keep a workflow payload small, and attachments can be saved to disk on the
+/// way out.
+#[derive(Clone, Copy)]
+pub struct GetOptions {
+    pub include_links: bool,
+    pub include_attachments: bool,
+    pub download_attachments: bool,
+}
+
+impl Default for GetOptions {
+    fn default() -> Self {
+        Self {
+            include_links: true,
+            include_attachments: true,
+            download_attachments: false,
+        }
+    }
+}
+
 /// Options for assembling a raw RFC 2822 message. `in_reply_to` must already be
 /// a bracketed RFC Message-ID (`<id@host>`); when set it adds the
 /// In-Reply-To/References headers Gmail needs to thread a reply.
@@ -189,7 +210,7 @@ pub async fn list(state: &AppState, max_results: u32, query: Option<&str>) -> Re
     Ok(json!({ "messages": result, "nextPageToken": list["nextPageToken"] }))
 }
 
-pub async fn get(state: &AppState, id: &str) -> Result<Value> {
+pub async fn get(state: &AppState, id: &str, opts: &GetOptions) -> Result<Value> {
     let tok = access_token(state).await?;
     let msg: Value = state
         .client
@@ -248,7 +269,17 @@ pub async fn get(state: &AppState, id: &str) -> Result<Value> {
     let is_reply = subj_l.starts_with("re:") || headers.contains_key("in-reply-to");
     let is_forward = subj_l.starts_with("fwd:") || subj_l.starts_with("fw:");
 
-    let links = extract_links(&body_main);
+    // Visible URLs plus every `href` target in the HTML part: the HTML-derived
+    // body (chosen for stub plain parts) carries no URLs of its own, and links
+    // behind anchor text are only present as hrefs.
+    let links = if opts.include_links {
+        let mut links = extract_links(&body_main);
+        collect_hrefs(&msg["payload"], &mut links);
+        Some(links)
+    } else {
+        None
+    };
+
     // Structured contacts lifted from the signature — the "company info below the
     // main body" the user wants surfaced separately.
     let contacts = signature.as_ref().map(|sig| {
@@ -259,7 +290,7 @@ pub async fn get(state: &AppState, id: &str) -> Result<Value> {
         })
     });
 
-    Ok(json!({
+    let mut out = json!({
         "id":               msg["id"],
         "threadId":         msg["threadId"],
         "labelIds":         msg["labelIds"],
@@ -278,13 +309,21 @@ pub async fn get(state: &AppState, id: &str) -> Result<Value> {
         "body_main":        body_main,
         "signature":        signature,
         "quoted_text":      quoted,
-        "links":            links,
         "contacts":         contacts,
-        "attachments":      attachments,
-        "images":           images,
         "attachment_count": attachment_count,
         "has_attachments":  attachment_count > 0,
-    }))
+    });
+    if let Some(links) = links {
+        out["links"] = json!(links);
+    }
+    if opts.include_attachments {
+        out["attachments"] = json!(attachments);
+        out["images"] = json!(images);
+    }
+    if opts.download_attachments {
+        out["files"] = json!(save_attachments(state, id, &attachments).await);
+    }
+    Ok(out)
 }
 
 pub async fn send(
@@ -380,7 +419,7 @@ pub async fn reply(
     } else if provided.is_empty() {
         (String::new(), thread_id.to_string(), subject.to_string())
     } else {
-        match get(state, provided).await {
+        match get(state, provided, &GetOptions::default()).await {
             Ok(orig) => (
                 orig["messageId"].as_str().unwrap_or_default().to_string(),
                 orig["threadId"].as_str().unwrap_or(thread_id).to_string(),
@@ -567,7 +606,7 @@ pub async fn forward(
     extra_note: Option<&str>,
 ) -> Result<Value> {
     // Fetch the original message so we can re-use its subject and body.
-    let original = get(state, message_id).await?;
+    let original = get(state, message_id, &GetOptions::default()).await?;
     let orig_subject = original["subject"].as_str().unwrap_or("(no subject)");
     let orig_body = original["body"].as_str().unwrap_or("");
     let orig_from = original["from"].as_str().unwrap_or("");
@@ -730,43 +769,105 @@ fn decode_part_data(part: &Value) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-/// Depth-first search the MIME tree for the first non-empty part of `mime`.
-fn find_part(payload: &Value, mime: &str) -> Option<String> {
-    if payload["mimeType"].as_str() == Some(mime) {
-        if let Some(text) = decode_part_data(payload) {
-            if !text.trim().is_empty() {
-                return Some(text);
-            }
-        }
-    }
-    if let Some(parts) = payload["parts"].as_array() {
-        for part in parts {
-            if let Some(text) = find_part(part, mime) {
-                return Some(text);
-            }
-        }
-    }
-    None
+/// A MIME part that is a file, not message text: it has a filename or is served
+/// as an attachment body.
+fn is_attachment_part(part: &Value) -> bool {
+    part["filename"].as_str().map_or(false, |f| !f.is_empty())
+        || part["body"]["attachmentId"].as_str().is_some()
 }
 
-/// Best human-readable body for a Gmail message payload. Prefers a `text/plain`
-/// part; otherwise converts the `text/html` part to readable plain text so the
-/// output matches what the user sees when opening the email in the Gmail inbox.
-fn extract_body(payload: &Value) -> String {
-    if let Some(text) = find_part(payload, "text/plain") {
-        return text.trim().to_string();
+/// Walk the MIME tree collecting every non-attachment text part, split into
+/// plain and HTML. Some senders (Mailchimp campaigns) ship a `text/plain` part
+/// that holds only the header/footer boilerplate while the article itself is
+/// HTML-only — so `extract_body` compares both instead of trusting the first
+/// plain part it finds. Parts with a filename / attachmentId are files, never
+/// the message body.
+fn collect_text_parts(part: &Value, plain: &mut Vec<String>, html: &mut Vec<String>) {
+    if is_attachment_part(part) {
+        return;
     }
-    if let Some(html) = find_part(payload, "text/html") {
-        return html_to_text(&html);
-    }
-    // Single-part message: the body data hangs directly off the payload.
-    if let Some(raw) = decode_part_data(payload) {
-        if looks_like_html(&raw) {
-            return html_to_text(&raw);
+    match part["mimeType"].as_str() {
+        Some("text/plain") => {
+            if let Some(text) = decode_part_data(part).filter(|t| !t.trim().is_empty()) {
+                plain.push(text);
+            }
         }
-        return raw.trim().to_string();
+        Some("text/html") => {
+            if let Some(markup) = decode_part_data(part).filter(|t| !t.trim().is_empty()) {
+                html.push(markup);
+            }
+        }
+        _ => {}
     }
-    String::new()
+    if let Some(parts) = part["parts"].as_array() {
+        for p in parts {
+            collect_text_parts(p, plain, html);
+        }
+    }
+}
+
+/// Append every `href` URL found in the message's HTML parts to `out` (deduped).
+fn collect_hrefs(part: &Value, out: &mut Vec<String>) {
+    if is_attachment_part(part) {
+        return;
+    }
+    if part["mimeType"].as_str() == Some("text/html") {
+        if let Some(markup) = decode_part_data(part) {
+            for url in extract_hrefs(&markup) {
+                if !out.iter().any(|u| u == &url) {
+                    out.push(url);
+                }
+            }
+        }
+    }
+    if let Some(parts) = part["parts"].as_array() {
+        for p in parts {
+            collect_hrefs(p, out);
+        }
+    }
+}
+
+/// Best human-readable body for a Gmail message payload. Prefers the plain-text
+/// part, but only when it carries roughly as much text as the HTML rendering —
+/// a stub plain part (header/footer only) must not hide the real message. HTML
+/// is converted to readable plain text so the output matches the inbox view.
+fn extract_body(payload: &Value) -> String {
+    let mut plain = Vec::new();
+    let mut html = Vec::new();
+    collect_text_parts(payload, &mut plain, &mut html);
+
+    let plain = plain
+        .into_iter()
+        .max_by_key(|t| t.chars().count())
+        .map(|t| t.trim().to_string());
+    let html = html
+        .into_iter()
+        .map(|h| html_to_text(&h))
+        .max_by_key(|t| t.chars().count());
+
+    match (plain, html) {
+        // Word counts, not characters: a boilerplate footer padded with long
+        // tracking URLs still has few words, while the article has many.
+        // shortcut: ratio heuristic; revisit if a verbose HTML footer ever
+        // outweighs a complete plain part.
+        (Some(p), Some(h)) if word_count(&p) * 3 < word_count(&h) => h,
+        (Some(p), _) => p,
+        (None, Some(h)) => h,
+        // Single-part message: the body data hangs directly off the payload.
+        (None, None) => decode_part_data(payload)
+            .map(|raw| {
+                if looks_like_html(&raw) {
+                    html_to_text(&raw)
+                } else {
+                    raw.trim().to_string()
+                }
+            })
+            .unwrap_or_default(),
+    }
+}
+
+fn word_count(s: &str) -> usize {
+    s.split_whitespace().count()
 }
 
 /// Heuristic: does this decoded body look like HTML rather than plain text?
@@ -1210,6 +1311,46 @@ fn extract_links(text: &str) -> Vec<String> {
     out
 }
 
+/// Collect unique `href="..."` targets from HTML markup, keeping absolute
+/// `http(s)` URLs only. Handles single/double quotes and spaces around `=`.
+fn extract_hrefs(html: &str) -> Vec<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(rel) = lower[from..].find("href") {
+        let at = from + rel;
+        // Only a real attribute: `href` must follow whitespace in a tag.
+        let boundary = at == 0 || lower.as_bytes()[at - 1].is_ascii_whitespace();
+        let mut j = at + 4;
+        while j < lower.len() && lower.as_bytes()[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if boundary && lower.as_bytes().get(j) == Some(&b'=') {
+            j += 1;
+            while j < lower.len() && lower.as_bytes()[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if let Some(&quote) = lower.as_bytes().get(j) {
+                if quote == b'"' || quote == b'\'' {
+                    let start = j + 1;
+                    if let Some(end) = html[start..].find(quote as char) {
+                        let url = html[start..start + end].trim();
+                        if (url.starts_with("http://") || url.starts_with("https://"))
+                            && !out.iter().any(|u| u == url)
+                        {
+                            out.push(url.to_string());
+                        }
+                        from = start + end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        from = at + 4;
+    }
+    out
+}
+
 /// Collect unique email addresses appearing anywhere in `text`.
 fn extract_emails(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -1473,40 +1614,49 @@ pub async fn download_attachment(
     }))
 }
 
+/// Save the given attachment metadata to `data/files`, best-effort: one failing
+/// attachment is skipped rather than aborting the rest. Shared by the explicit
+/// download-all tool and `get`'s "Save Attachments" toggle.
+async fn save_attachments(state: &AppState, message_id: &str, attachments: &[Value]) -> Vec<Value> {
+    let download_dir = axon_core::data_files_dir();
+    if std::fs::create_dir_all(&download_dir).is_err() {
+        return Vec::new();
+    }
+
+    let mut files = Vec::new();
+    for att in attachments {
+        let att_id = att["attachmentId"].as_str().unwrap_or("");
+        if att_id.is_empty() {
+            continue;
+        }
+        let filename = att["filename"].as_str().unwrap_or("attachment");
+        let bytes = match fetch_attachment_bytes(state, message_id, att_id).await {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        // Overwrite same-named attachments so only the newest copy is kept.
+        let path = download_dir.join(sanitize_filename(filename));
+        if std::fs::write(&path, &bytes).is_err() {
+            continue;
+        }
+        files.push(json!({
+            "filename":  filename,
+            "file_path": path.to_string_lossy(),
+            "mimeType":  att["mimeType"],
+            "size":      bytes.len(),
+            "inline":    att["inline"],
+            "kind":      att["kind"],
+        }));
+    }
+    files
+}
+
 /// Download *every* attachment on a message to local file paths. Best-effort:
 /// a single failing attachment is skipped rather than aborting the rest.
 pub async fn download_all_attachments(state: &AppState, message_id: &str) -> Result<Value> {
-    let msg = get(state, message_id).await?;
-    let download_dir = axon_core::data_files_dir();
-    std::fs::create_dir_all(&download_dir)?;
-
-    let mut files = Vec::new();
-    if let Some(atts) = msg["attachments"].as_array() {
-        for att in atts {
-            let att_id = att["attachmentId"].as_str().unwrap_or("");
-            if att_id.is_empty() {
-                continue;
-            }
-            let filename = att["filename"].as_str().unwrap_or("attachment");
-            let bytes = match fetch_attachment_bytes(state, message_id, att_id).await {
-                Ok(b) => b,
-                Err(_) => continue,
-            };
-            // Overwrite same-named attachments so only the newest copy is kept.
-            let path = download_dir.join(sanitize_filename(filename));
-            if std::fs::write(&path, &bytes).is_err() {
-                continue;
-            }
-            files.push(json!({
-                "filename":  filename,
-                "file_path": path.to_string_lossy(),
-                "mimeType":  att["mimeType"],
-                "size":      bytes.len(),
-                "inline":    att["inline"],
-                "kind":      att["kind"],
-            }));
-        }
-    }
+    let msg = get(state, message_id, &GetOptions::default()).await?;
+    let attachments = msg["attachments"].as_array().cloned().unwrap_or_default();
+    let files = save_attachments(state, message_id, &attachments).await;
 
     Ok(json!({
         "message_id": message_id,
@@ -1570,6 +1720,72 @@ mod tests {
         assert_eq!(html_to_text("a &notareal; b"), "a &notareal; b");
     }
 
+    fn encoded(text: &str) -> String {
+        URL_SAFE_NO_PAD.encode(text)
+    }
+
+    #[test]
+    fn footer_only_plain_part_falls_back_to_html() {
+        // Mailchimp-style: the plain part is just header/footer boilerplate,
+        // the article lives only in the HTML part.
+        let payload = json!({
+            "mimeType": "multipart/alternative",
+            "parts": [
+                { "mimeType": "text/plain", "body": { "data": encoded(
+                    "View this email in your browser\n\n** Donate (https://x)"
+                ) } },
+                { "mimeType": "text/html", "body": { "data": encoded(
+                    "<p>With a Grateful Heart</p><p>John Tay was a man seized by an idea: The people of God had a message, and he carried it across the sea. He crossed the ocean, raised the money, and built the ship so the island could hear the truth.</p>"
+                ) } }
+            ]
+        });
+        let body = extract_body(&payload);
+        assert!(body.contains("John Tay"), "body was {body:?}");
+    }
+
+    #[test]
+    fn complete_plain_part_beats_the_html_rendering() {
+        let payload = json!({
+            "mimeType": "multipart/alternative",
+            "parts": [
+                { "mimeType": "text/plain", "body": { "data": encoded("Hello\n\nThanks") } },
+                { "mimeType": "text/html", "body": { "data": encoded("<div>Hello</div><div>Thanks</div>") } }
+            ]
+        });
+        assert_eq!(extract_body(&payload), "Hello\n\nThanks");
+    }
+
+    #[test]
+    fn complete_plain_part_wins_even_when_html_duplicates_it() {
+        // Responsive templates repeat the whole message for mobile/desktop, so
+        // the HTML text is twice as long as the (complete) plain part.
+        let text = "First line.\n\nSecond paragraph with a few more words in it.";
+        let payload = json!({
+            "mimeType": "multipart/alternative",
+            "parts": [
+                { "mimeType": "text/plain", "body": { "data": encoded(text) } },
+                { "mimeType": "text/html", "body": { "data": encoded(
+                    "<div>First line.</div><div>Second paragraph with a few more words in it.</div>\
+                     <div>First line.</div><div>Second paragraph with a few more words in it.</div>"
+                ) } }
+            ]
+        });
+        assert_eq!(extract_body(&payload), text);
+    }
+
+    #[test]
+    fn attached_text_files_are_not_the_body() {
+        let payload = json!({
+            "mimeType": "multipart/mixed",
+            "parts": [
+                { "mimeType": "text/plain", "body": { "data": encoded("The actual message.") } },
+                { "mimeType": "text/plain", "filename": "notes.txt",
+                  "body": { "attachmentId": "a1", "data": encoded("ATTACHMENT TEXT") } }
+            ]
+        });
+        assert_eq!(extract_body(&payload), "The actual message.");
+    }
+
     #[test]
     fn snippet_entities_are_decoded() {
         let snippet = json!("Scope out what&#39;s changed. Upload files &amp; ask about");
@@ -1618,6 +1834,43 @@ mod tests {
                 "http://foo.org".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn extracts_hrefs_from_html_attributes() {
+        let html = r##"<a href="https://a.test/x">A</a><a HREF = 'http://b.test/y'>B</a><a href="#frag">F</a><a data-href="https://no.test">N</a>"##;
+        assert_eq!(
+            extract_hrefs(html),
+            vec![
+                "https://a.test/x".to_string(),
+                "http://b.test/y".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn hrefs_are_deduped_and_skip_non_http_schemes() {
+        let html = r#"<a href="https://a.test/x">1</a><a href="https://a.test/x">2</a><a href="mailto:x@y.z">m</a>"#;
+        assert_eq!(extract_hrefs(html), vec!["https://a.test/x".to_string()]);
+    }
+
+    #[test]
+    fn hrefs_from_attachment_html_are_ignored() {
+        let payload = json!({
+            "mimeType": "multipart/mixed",
+            "parts": [
+                { "mimeType": "text/html", "body": { "data": encoded(
+                    r#"<a href="https://real.test">x</a>"#
+                ) } },
+                { "mimeType": "text/html", "filename": "page.html",
+                  "body": { "attachmentId": "a1", "data": encoded(
+                    r#"<a href="https://attached.test">x</a>"#
+                ) } }
+            ]
+        });
+        let mut links = Vec::new();
+        collect_hrefs(&payload, &mut links);
+        assert_eq!(links, vec!["https://real.test".to_string()]);
     }
 
     #[test]

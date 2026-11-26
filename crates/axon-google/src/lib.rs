@@ -101,7 +101,7 @@ impl GoogleService {
 
             // Gmail
             Tool::new("gmail_list", "List Gmail messages. Returns id, subject, from, date, snippet. Use this when asked to check email, the inbox, or unread mail (query 'is:unread').", schema!({"max_results":{"type":"integer","default":10,"description":"Max messages (max 10)"},"query":{"type":"string","description":"Gmail search query, e.g. 'is:unread from:boss@co.com'"}}, [])),
-            Tool::new("gmail_get", "Get a full Gmail message: decoded body split into main text / signature / quoted reply, parsed sender, links, contacts, and attachment metadata.", schema!({"id":{"type":"string","description":"Message ID"}}, ["id"])),
+            Tool::new("gmail_get", "Get a full Gmail message: decoded body split into main text / signature / quoted reply, parsed sender, links, contacts, and attachment metadata.", schema!({"id":{"type":"string","description":"Message ID"},"include_links":{"type":"boolean","default":true,"title":"Extract Links","description":"Include every URL found in the message text and HTML in links[]."},"include_attachments":{"type":"boolean","default":true,"title":"Include Attachments","description":"Include the attachments[] and images[] metadata. Turn off when only the body is needed."},"download_attachments":{"type":"boolean","default":false,"title":"Save Attachments","description":"Download every attachment to data/files and return the local paths in files[]."}}, ["id"])),
             Tool::new("gmail_send", "Send a Gmail email, optionally with a file attachment.", schema!({"to":{"type":"string"},"subject":{"type":"string"},"body":{"type":"string"},"cc":{"type":"string"},"bcc":{"type":"string"},"send_attachment":{"type":"boolean","default":false,"title":"Send Attachment","description":"Toggle on to attach a file from a local/server path"},"attachment_path":{"type":"string","title":"Attachment Path","description":"Local/server file path to attach (e.g. /data/files/quote.pdf)","displayOptions":{"show":{"send_attachment":[true]}}}}, ["to","subject","body"])),
             Tool::new("gmail_reply", "Reply to a Gmail message thread, optionally with a file attachment. Pass the original message_id (Gmail id or RFC Message-ID); thread_id/subject are derived when omitted.", schema!({"message_id":{"type":"string"},"to":{"type":"string"},"body":{"type":"string"},"subject":{"type":"string"},"thread_id":{"type":"string"},"send_attachment":{"type":"boolean","default":false,"title":"Send Attachment","description":"Toggle on to attach a file from a local/server path"},"attachment_path":{"type":"string","title":"Attachment Path","description":"Local/server file path to attach","displayOptions":{"show":{"send_attachment":[true]}}}}, ["message_id","to","body"])),
             Tool::new("gmail_search", "Search Gmail messages by query string. Limited to 10 results.", schema!({"query":{"type":"string"},"max_results":{"type":"integer","default":10}}, ["query"])),
@@ -411,7 +411,17 @@ impl GoogleService {
                 )
                 .await
             }
-            "gmail_get" => gmail::get(&self.0, s("id")?).await,
+            "gmail_get" => {
+                let opts = gmail::GetOptions {
+                    include_links: a.get("include_links").map(truthy).unwrap_or(true),
+                    include_attachments: a.get("include_attachments").map(truthy).unwrap_or(true),
+                    download_attachments: a
+                        .get("download_attachments")
+                        .map(truthy)
+                        .unwrap_or(false),
+                };
+                gmail::get(&self.0, s("id")?, &opts).await
+            }
             "gmail_send" => {
                 let cc = a.get("cc").and_then(|v| v.as_str());
                 let bcc = a.get("bcc").and_then(|v| v.as_str());
