@@ -25,11 +25,13 @@ pub async fn transcribe_audio(
     State(state): State<AppState>,
     mut multipart: Multipart,
 ) -> Json<Value> {
-    let Some(cfg) = crate::stt::config_from_settings(&state.settings) else {
+    // Same gate as before the pool existed, widened: voice input is configured
+    // when either a `role = "stt"` pool model or the `stt.*` settings exist.
+    if !crate::stt::configured(&state.settings, &state.router).await {
         return Json(json!({
-            "error": "Speech-to-text is not configured — set stt.base_url and stt.model under Settings → Voice Input (e.g. Groq: https://api.groq.com/openai/v1 + whisper-large-v3-turbo)."
+            "error": "Speech-to-text is not configured — add a model with role \"stt\" on the Models page (e.g. Groq whisper-large-v3-turbo), or set stt.base_url and stt.model under Settings → Voice Input (e.g. Groq: https://api.groq.com/openai/v1 + whisper-large-v3-turbo)."
         }));
-    };
+    }
 
     // First non-empty field is the clip; the browser sends exactly one.
     let mut audio: Option<(Vec<u8>, String, String)> = None;
@@ -50,10 +52,14 @@ pub async fn transcribe_audio(
         return Json(json!({"error": "no audio data received"}));
     };
 
-    match crate::stt::transcribe(&cfg, bytes, &filename, &mime).await {
+    // Pool first (`role = "stt"`, rotation on rate-limit/error), `stt.*`
+    // settings as fallback — mirrored on the TTS side of this file.
+    match crate::stt::transcribe_routed(&state.router, &state.settings, bytes, &filename, &mime)
+        .await
+    {
         Ok(text) => Json(json!({"ok": true, "text": text})),
         Err(e) => {
-            tracing::warn!("STT transcription failed ({}): {:#}", cfg.model, e);
+            tracing::warn!("STT transcription failed: {:#}", e);
             Json(json!({"error": format!("{:#}", e)}))
         }
     }
@@ -79,13 +85,49 @@ pub async fn speak_text(State(state): State<AppState>, Json(payload): Json<Value
         )
             .into_response();
     }
+    // An all-emoji / bare-fence reply reduces to nothing speakable for ANY
+    // engine — reject before the ladder so the pool, the settings path and
+    // Piper don't each rediscover it (and log it) in turn.
+    if !crate::tts::has_speakable_text(&text) {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": "no speakable text in this reply"})),
+        )
+            .into_response();
+    }
+    // `tts.prefer_local` inverts the hosted-vs-local order: local Piper speaks
+    // first — free and offline, so voice replies survive hosted-pool outages —
+    // and the hosted voices only get the reply when Piper is not installed or
+    // fails. Off (default) keeps the hosted-first ladder below.
+    if state.settings.get_bool("tts.prefer_local", false) {
+        if let Some(cfg) = crate::tts::piper_fallback_config(&state.settings) {
+            match crate::tts::speak(&cfg, &text).await {
+                Ok(audio) => {
+                    tracing::info!(
+                        "speech served by local Piper voice '{}' (tts.prefer_local)",
+                        cfg.model
+                    );
+                    return speech_response(audio);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "Piper (tts.prefer_local) failed: {:#}, falling through to hosted voices",
+                        e
+                    );
+                }
+            }
+        }
+    }
+
     // Pool first: any model tagged role="tts" on the Models page routes through
     // the router, which rotates to the next key when one is rate-limited or out
     // of quota. `Ok(None)` means no such model exists at all — the settings
     // fallback below is then the whole configuration, exactly as before the
     // pool existed. A pool that exists but is exhausted still falls through to
-    // settings, which is what makes a local Piper install a genuinely useful
-    // last resort: paid voices while credit lasts, offline voice after.
+    // settings, and past that to Piper: the local engine is the ultimate
+    // fallback both when nothing is configured and when every hosted voice is
+    // exhausted — free, offline, no keys, so a paid-pool outage degrades to a
+    // robotic voice rather than silence.
     match crate::router::speak_with_router(&state.router, &state.settings, &text).await {
         Ok(Some(route)) => {
             tracing::debug!("speech served by pool model '{}'", route.model_name);
@@ -100,23 +142,52 @@ pub async fn speak_text(State(state): State<AppState>, Json(payload): Json<Value
         }
     }
 
-    let Some(cfg) = crate::tts::config_from_settings(&state.settings) else {
+    match crate::tts::resolved_config(&state.settings, &state.router).await {
+        Some(cfg) => match crate::tts::speak(&cfg, &text).await {
+            Ok(audio) => speech_response(audio),
+            Err(e) => {
+                tracing::warn!("TTS synthesis failed ({}): {:#}, trying Piper", cfg.model, e);
+                piper_fallback(&state, &text, e).await
+            }
+        },
+        // Nothing configured at all — Piper *is* the voice when it's installed.
+        None => piper_fallback(
+            &state,
+            &text,
+            anyhow::anyhow!("text-to-speech is not configured"),
+        )
+        .await,
+    }
+}
+
+/// The last rung of the TTS ladder: local Piper on its first installed voice.
+/// Piper being absent or failing returns the same non-2xx JSON the callers
+/// already treat as "no server TTS" (the Chat page falls back to browser
+/// speech synthesis), so a missing install changes nothing.
+async fn piper_fallback(
+    state: &AppState,
+    text: &str,
+    upstream_error: anyhow::Error,
+) -> Response {
+    let Some(cfg) = crate::tts::piper_fallback_config(&state.settings) else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
-                "error": "Text-to-speech is not configured — add a model with role \"tts\" on the Models page (e.g. provider elevenlabs), or set tts.base_url and tts.model under Settings → Voice Replies (e.g. Groq: https://api.groq.com/openai/v1 + playai-tts + voice Fritz-PlayAI)."
+                "error": format!("{upstream_error:#} — and Piper is not installed locally. Add a model with role \"tts\" on the Models page (its key must resolve — put DEEPGRAM_API_KEY or the provider's variable in .env and restart), or set tts.base_url, tts.model and tts.api_key under Settings → Voice Replies, or install Piper (deploy/setup-piper.sh).")
             })),
         )
             .into_response();
     };
-
-    match crate::tts::speak(&cfg, &text).await {
-        Ok(audio) => speech_response(audio),
+    match crate::tts::speak(&cfg, text).await {
+        Ok(audio) => {
+            tracing::info!("speech served by local Piper voice '{}'", cfg.model);
+            speech_response(audio)
+        }
         Err(e) => {
-            tracing::warn!("TTS synthesis failed ({}): {:#}", cfg.model, e);
+            tracing::warn!("Piper fallback failed: {:#}", e);
             (
                 StatusCode::BAD_GATEWAY,
-                Json(json!({"error": format!("{:#}", e)})),
+                Json(json!({"error": format!("{upstream_error:#} — Piper fallback also failed: {e:#}")})),
             )
                 .into_response()
         }

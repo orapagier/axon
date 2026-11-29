@@ -5,6 +5,7 @@ import { toast } from '../lib/toast.js'
 import { useHeaderSearch } from '../lib/headerSearch.js'
 import SearchableSelect from '../components/SearchableSelect.vue'
 import SelfImprovementPanel from '../components/SelfImprovementPanel.vue'
+import { listBrowserVoices, browserVoiceId, setBrowserVoice, synthBlob } from '../lib/ttsBrowser.js'
 
 const byCategory = ref({})
 const settingsSearch = ref('')
@@ -28,8 +29,8 @@ const CATEGORY_META = {
   retention: { title: 'Database Retention', description: 'How long agent run history, tool observations, workflow runs, and webhook events are kept before the daily housekeeping sweep prunes them. Lower values keep the database smaller.' },
   router: { title: 'Router', description: 'Model failover behavior and the pattern → embedding → LLM tool-routing tiers.' },
   scheduler: { title: 'Scheduler', description: 'Background jobs, polling cadence, and automation timing.' },
-  stt: { title: 'Voice Input', description: 'OpenAI-compatible speech-to-text powering the Chat page microphone and voice messages on the messaging gateways (Telegram voice notes, Slack audio clips). Set a base URL (Groq: https://api.groq.com/openai/v1; OpenAI: https://api.openai.com/v1) and pick a model — the dropdown lists the transcription models that platform exposes. Applies immediately, no restart needed.' },
-  tts: { title: 'Voice Replies', description: 'Text-to-speech that speaks agent replies on the Chat page — after a voice message, the answer is read back in this voice. Set a base URL (Groq: https://api.groq.com/openai/v1; OpenAI: https://api.openai.com/v1; Gemini: https://generativelanguage.googleapis.com/v1beta/openai — Gemini has no OpenAI-style speech route, so it is served through its native speech API automatically; or the literal word "piper" for a free offline local voice, no API key or network round-trip — see deploy/setup-piper.sh), a model, and a voice name (Gemini voices: Kore, Puck, Zephyr, …; Piper voices are picked from the model dropdown instead). Leave blank — or if the endpoint errors or is rate-limited — and the dashboard falls back to the browser’s built-in speech synthesis. Applies immediately, no restart needed.' },
+  stt: { title: 'Voice Input', description: 'OpenAI-compatible speech-to-text powering the Chat page microphone and voice messages on the messaging gateways (Telegram voice notes, Slack audio clips). Nothing to configure here: add models tagged role=stt on the Models page and voice mode uses them automatically, failing over on rate limits and errors. This section is an optional override — a manual base URL + model (Groq: https://api.groq.com/openai/v1; OpenAI: https://api.openai.com/v1) used only when no role=stt model exists or the whole pool fails. Applies immediately, no restart needed.' },
+  tts: { title: 'Voice Replies', description: 'Text-to-speech that speaks agent replies on the Chat page — after a voice message, the answer is read back in this voice. Nothing to configure here: add models tagged role=tts on the Models page (a voice is optional — the provider\'s default female voice is used) and voice mode uses them automatically, failing over on rate limits and errors. Ladder: browser voice (this device, if selected above) → role=tts pool → this section (optional override) → local Piper automatically (free, offline, first installed voice — see deploy/setup-piper.sh) → the browser\'s built-in speech synthesis. Turn on tts.prefer_local to move local Piper ahead of the hosted voices (Piper → pool → tts.*), so paid voices only cover Piper failures. Applies immediately, no restart needed.' },
   watcher: { title: 'Smart Notifications', description: 'Auto-polling watchers (Gmail, Outlook, Calendar, Facebook), quiet hours, and where notifications are delivered.' },
   websearch: { title: 'Web Search', description: 'Search provider behavior and retrieval policy.' },
   workflow: { title: 'Workflows', description: 'Run concurrency and queueing, version snapshots, resume/approval links, and webhook deduplication.' },
@@ -133,7 +134,12 @@ watch(
 )
 
 async function load() {
-  const [d, pData] = await Promise.all([get('/settings'), get('/patterns')])
+  const [d, pData, mData] = await Promise.all([
+    get('/settings'),
+    get('/patterns'),
+    get('/models').catch(() => ({ models: [] })),
+  ])
+  poolModels.value = mData.models || []
   const settings = d.settings || []
   const grouped = {}
   settings.forEach((s) => {
@@ -218,6 +224,17 @@ function selectSection(id) {
   settingsSearch.value = ''
 }
 
+// ── Browser voice (per-device, localStorage — see ttsBrowser.js) ────────────
+// Selecting a voice warms the engine right away, so the first spoken reply
+// doesn't pay the one-time voice-download + init cost.
+const browserVoices = ref([])
+const browserVoiceSel = ref(browserVoiceId())
+
+function onBrowserVoiceChange() {
+  setBrowserVoice(browserVoiceSel.value)
+  if (browserVoiceSel.value) synthBlob('Hello.')
+}
+
 // ── stt.model / tts.model dropdowns ─────────────────────────────────────────
 // Audio models available at the CURRENT base_url draft of that group (saved or
 // not), fetched from /audio/models: server-side daily prefetch cache first,
@@ -280,10 +297,38 @@ function useAudioModels(kind) {
   return { models, loading, options }
 }
 
-const { models: sttModels, loading: sttModelsLoading, options: sttModelOptions } =
+const { models: sttModels, loading: sttModelsLoading, options: sttCatalogueOptions } =
   useAudioModels('stt')
-const { models: ttsModels, loading: ttsModelsLoading, options: ttsModelOptions } =
+const { models: ttsModels, loading: ttsModelsLoading, options: ttsCatalogueOptions } =
   useAudioModels('tts')
+
+// Router-pool models (role = "stt" / "tts" rows from the Models page) lead
+// their dropdown: picking one writes the row's NAME into stt.model / tts.model
+// and the backend then uses that row's own endpoint and key — nothing to type.
+// The catalogue of the manually-entered base URL follows as free-text options.
+const poolModels = ref([])
+
+function poolOptions(role) {
+  return poolModels.value
+    .filter((m) => m.role === role)
+    .map((m) => ({
+      value: m.name,
+      name: m.name,
+      description: `pool · ${m.provider} · ${m.model_id}`,
+    }))
+}
+
+const sttModelOptions = computed(() => [
+  ...poolOptions('stt'),
+  ...sttCatalogueOptions.value,
+])
+const ttsModelOptions = computed(() => [
+  ...poolOptions('tts'),
+  ...ttsCatalogueOptions.value,
+])
+
+const sttPoolCount = computed(() => poolOptions('stt').length)
+const ttsPoolCount = computed(() => poolOptions('tts').length)
 
 function isSecret(s) {
   // Only string values can be secrets — int knobs like max_total_tokens or
@@ -299,6 +344,9 @@ function isPrompt(key) {
 }
 
 onMounted(load)
+onMounted(async () => {
+  browserVoices.value = await listBrowserVoices()
+})
 </script>
 
 <template>
@@ -418,13 +466,17 @@ onMounted(load)
                       class="set-stt-note"
                     >loading models…</span>
                     <span
+                      v-else-if="sttPoolCount"
+                      class="set-stt-note"
+                    >{{ sttPoolCount }} pool model{{ sttPoolCount === 1 ? '' : 's' }} (role=stt on the Models page) — pick one, no base URL or key needed</span>
+                    <span
                       v-else-if="sttModels.length"
                       class="set-stt-note"
                     >{{ sttModels.length }} available from base URL</span>
                     <span
                       v-else
                       class="set-stt-note"
-                    >set stt.base_url to list models, or type any ID</span>
+                    >add role=stt models on the Models page, or set stt.base_url to list models</span>
                   </div>
 
                   <div
@@ -442,13 +494,17 @@ onMounted(load)
                       class="set-stt-note"
                     >loading models…</span>
                     <span
+                      v-else-if="ttsPoolCount"
+                      class="set-stt-note"
+                    >{{ ttsPoolCount }} pool model{{ ttsPoolCount === 1 ? '' : 's' }} (role=tts on the Models page) — pick one, no base URL or key needed</span>
+                    <span
                       v-else-if="ttsModels.length"
                       class="set-stt-note"
                     >{{ ttsModels.length }} available from base URL</span>
                     <span
                       v-else
                       class="set-stt-note"
-                    >set tts.base_url to list models, or type any ID</span>
+                    >add role=tts models on the Models page, or set tts.base_url to list models — local Piper is the automatic last resort</span>
                   </div>
 
                   <textarea
@@ -493,6 +549,38 @@ onMounted(load)
                     class="set-input"
                     placeholder="Value"
                   >
+                </div>
+              </div>
+            </div>
+
+            <!-- Per-device browser voice (localStorage, not a server setting):
+                 synthesis runs in THIS browser, offloading the server. -->
+            <div
+              v-if="cat.key === 'tts'"
+              class="list-row set-row"
+            >
+              <div class="set-row-grid">
+                <div class="set-copy">
+                  <span class="set-key">browser voice (this device)</span>
+                  <p class="row-desc">Synthesize replies in this browser instead of on the server. First use downloads the voice (25–80 MB) and caches it in the browser; switching voices downloads on demand. Unavailable or failing, everything falls back to the server ladder above.</p>
+                </div>
+                <div class="set-control">
+                  <select
+                    v-model="browserVoiceSel"
+                    class="set-input"
+                    @change="onBrowserVoiceChange"
+                  >
+                    <option value="">Off — server TTS</option>
+                    <option
+                      v-for="v in browserVoices"
+                      :key="v.id"
+                      :value="v.id"
+                    >{{ v.label }}</option>
+                  </select>
+                  <span
+                    v-if="!browserVoices.length"
+                    class="set-stt-note"
+                  >no browser voices deployed — run deploy/build-browser-tts.sh</span>
                 </div>
               </div>
             </div>

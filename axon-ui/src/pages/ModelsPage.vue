@@ -43,11 +43,18 @@ const PROVIDERS = [
   { value: 'anthropic', label: 'Anthropic' },
   { value: 'groq', label: 'Groq' },
   { value: 'cerebras', label: 'Cerebras' },
+  { value: 'mistral', label: 'Mistral AI' },
   { value: 'nvidia', label: 'NVIDIA' },
   { value: 'openrouter', label: 'OpenRouter' },
   { value: 'cloudflare', label: 'Cloudflare Workers AI' },
   { value: 'ollama', label: 'Ollama' },
   { value: 'elevenlabs', label: 'ElevenLabs (speech)' },
+  { value: 'deepgram', label: 'Deepgram (speech — STT + TTS)' },
+  // Any host not listed: the backend treats unknown providers as
+  // OpenAI-compatible everywhere (chat calls, model listing, audio endpoints
+  // key off base_url), so a custom host only needs this entry, a Base URL,
+  // and an API key.
+  { value: 'custom', label: 'Custom (OpenAI-compatible — set Base URL)' },
 ]
 
 // Live Model-ID dropdown: options are the provider's models, prefetched daily
@@ -131,6 +138,9 @@ async function fetchAvailableModels() {
     const r = await post('/models/available', {
       provider,
       base_url: form.value.base_url || '',
+      // A first-time provider has no saved key, so the form's key is what
+      // makes the live list work.
+      api_key: form.value.api_key || '',
       // On edit, let the backend reuse the model's own base_url grouping.
       name: editing.value ? form.value.name : undefined,
     })
@@ -148,9 +158,10 @@ function scheduleFetchModels() {
   modelsFetchTimer = setTimeout(fetchAvailableModels, 400)
 }
 
-// Refetch when the provider or base URL changes while the modal is open.
+// Refetch when the provider, base URL or key changes while the modal is open —
+// the form's key is what authorizes the live list for a first-time provider.
 watch(
-  () => [form.value.provider, form.value.base_url],
+  () => [form.value.provider, form.value.base_url, form.value.api_key],
   () => {
     if (modalOpen.value) scheduleFetchModels()
   }
@@ -578,12 +589,18 @@ onMounted(load)
       </div>
 
       <div class="form-field">
-        <label>Base URL (optional)</label>
+        <label>Base URL {{ form.provider === 'custom' ? '(required)' : '(optional)' }}</label>
         <input
           v-model="form.base_url"
           type="text"
           placeholder="https://api.openai.com/v1"
         >
+        <p
+          v-if="form.provider === 'custom'"
+          class="field-hint"
+        >
+          Required for a custom provider — the OpenAI-compatible root, e.g. https://api.deepinfra.com/v1. Model listing, chat, STT and TTS all use it.
+        </p>
       </div>
 
       <div
@@ -649,6 +666,9 @@ onMounted(load)
               </option>
               <option value="tts">
                 TTS (spoken replies)
+              </option>
+              <option value="stt">
+                STT (voice transcription)
               </option>
             </optgroup>
             <option value="paid_model">

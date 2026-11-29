@@ -17,6 +17,7 @@
 // fall back to speechSynthesis, and when that can't speak either it resolves
 // false and the caller plays the old chime.
 import { postRaw } from './api.js'
+import { browserVoiceEnabled, synthBlob } from './ttsBrowser.js'
 
 // Keep every ack to words a text-to-speech engine reads as a word, not as
 // spelled-out letters. Piper's espeak-ng phonemizer turns "Mm-hmm?" into
@@ -50,6 +51,15 @@ function fetchPhrase(text) {
   if (running) return running
   const p = (async () => {
     try {
+      // Browser voice first (per-device, ttsBrowser.js): the same voice as
+      // spoken replies, synthesized on this machine. Null → server path below.
+      if (browserVoiceEnabled()) {
+        const local = await synthBlob(text)
+        if (local) {
+          cache.set(text, URL.createObjectURL(local))
+          return true
+        }
+      }
       const res = await postRaw('/audio/speech', { text })
       const type = res.headers.get('content-type') || ''
       if (res.ok && type.startsWith('audio/')) {

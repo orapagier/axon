@@ -17,6 +17,7 @@ import {
 } from '../lib/voiceprompts.js'
 import { buildTtsEnvelope, readLevel } from '../lib/audioLevel.js'
 import { loadVoiceTuning, saveVoiceTuning, VOICE_TUNING_RANGES, VOICE_TUNING_DEFAULTS } from '../lib/voiceTuning.js'
+import { browserVoiceEnabled, synthBlob } from '../lib/ttsBrowser.js'
 import SearchInput from '../components/SearchInput.vue'
 import VoiceOrb from '../components/VoiceOrb.vue'
 import EnrollWakeWord from '../components/EnrollWakeWord.vue'
@@ -429,7 +430,10 @@ function handleWsEvent(ev) {
       if (agentIdx >= 0) {
         messages.value[agentIdx].thinking = false
         messages.value[agentIdx].status = ''
-        if (!messages.value[agentIdx].text && ev.full_text) {
+        // Tokens now stream live (raw model text); full_text is the server's
+        // post-processed answer (reasoning stripped, markdown cleaned, file
+        // links staged) — always authoritative, so replace whatever streamed.
+        if (ev.full_text) {
           messages.value[agentIdx].text = ev.full_text
         }
         const dur = ev.total_duration_ms ? ` | ${ev.total_duration_ms}ms` : ''
@@ -1399,6 +1403,34 @@ function stopSpeaking() {
   speakingIdx.value = -1
 }
 
+// Shared reply playback for a synthesized blob (server TTS or the browser
+// voice from ttsBrowser.js): wires the hands-free orb envelope and the
+// natural-end/error handlers, then plays. Only a played-to-the-end reply may
+// open the follow-up window; an error never does.
+async function playReplyBlob(idx, blob) {
+  audioUrl = URL.createObjectURL(blob)
+  audioEl = new Audio(audioUrl)
+  // Drive the hands-free orb from this reply's decoded envelope.
+  attachSpeakEnvelope(audioEl, blob)
+  audioEl.onplaying = () => markSpeaking(idx)
+  audioEl.onended = () => {
+    if (speakingIdx.value !== idx) return
+    const followup = followupEligible
+    stopSpeaking()
+    if (followup) {
+      handsFreePhase.value = 'thinking'
+      startFollowupCapture()
+    } else {
+      endHandsFree()
+    }
+  }
+  audioEl.onerror = () => {
+    if (speakingIdx.value === idx) stopSpeaking()
+    endHandsFree()
+  }
+  await audioEl.play()
+}
+
 // ── Voice tuning (per-device, localStorage — see voiceTuning.js) ────────────
 const voiceTuning = ref(loadVoiceTuning())
 const tuningOpen = ref(false)
@@ -1483,34 +1515,23 @@ async function toggleSpeak(idx) {
   if (audioSupported) {
     try {
       speakAbort = new AbortController()
+      // Browser voice first (per-device, ttsBrowser.js): synthesis runs on this
+      // machine, so the server never does voice work. Null on any failure
+      // (bundle not deployed, engine error, abort) → the server ladder below.
+      if (browserVoiceEnabled()) {
+        const local = await synthBlob(text, { signal: speakAbort.signal })
+        if (seq !== speakSeq) return // stopped while synthesizing
+        if (local) {
+          await playReplyBlob(idx, local)
+          return
+        }
+      }
       const res = await postRaw('/audio/speech', { text }, speakAbort.signal)
       const type = res.headers.get('content-type') || ''
       if (res.ok && type.startsWith('audio/')) {
         const blob = await res.blob()
         if (seq !== speakSeq) return // stopped while synthesizing
-        audioUrl = URL.createObjectURL(blob)
-        audioEl = new Audio(audioUrl)
-        // Drive the hands-free orb from this reply's decoded envelope.
-        attachSpeakEnvelope(audioEl, blob)
-        audioEl.onplaying = () => markSpeaking(idx)
-        // Natural end and failure diverge: only a played-to-the-end reply may
-        // open the follow-up window (read the flag before stopSpeaking clears it).
-        audioEl.onended = () => {
-          if (speakingIdx.value !== idx) return
-          const followup = followupEligible
-          stopSpeaking()
-          if (followup) {
-            handsFreePhase.value = 'thinking'
-            startFollowupCapture()
-          } else {
-            endHandsFree()
-          }
-        }
-        audioEl.onerror = () => {
-          if (speakingIdx.value === idx) stopSpeaking()
-          endHandsFree()
-        }
-        await audioEl.play()
+        await playReplyBlob(idx, blob)
         return
       }
       // Non-audio answer — say why once, or a dead tts.* config is
@@ -1693,25 +1714,46 @@ class StreamingSpeech {
     while (this.pending.length && !this.aborted && !this.serverDown) {
       const sentence = this.pending.shift()
       let ok = false
-      try {
+      // Browser voice first (per-device, ttsBrowser.js): synthesis runs on
+      // this machine — the server does no voice work. A miss (bundle not
+      // deployed, engine error) falls through to the server below. A success
+      // counts as anyServer so one odd failure can't flip the whole reply to
+      // the fallback voice.
+      if (browserVoiceEnabled()) {
         this.fetchAbort = new AbortController()
-        const res = await postRaw('/audio/speech', { text: sentence }, this.fetchAbort.signal)
+        const local = await synthBlob(sentence, { signal: this.fetchAbort.signal })
         this.fetchAbort = null
         if (this.aborted) return
-        const type = res.headers.get('content-type') || ''
-        if (res.ok && type.startsWith('audio/')) {
-          const blob = await res.blob()
-          if (this.aborted) return
+        if (local) {
+          ok = true
           this.anyServer = true
           // Keep the blob so playback can decode its orb envelope (see
           // attachSpeakEnvelope); the URL is what the <audio> element plays.
-          this.playQueue.push({ url: URL.createObjectURL(blob), blob })
+          this.playQueue.push({ url: URL.createObjectURL(local), blob: local })
           this.startPlaybackIfIdle()
-          ok = true
         }
-      } catch {
-        this.fetchAbort = null
-        if (this.aborted) return
+      }
+      if (!ok) {
+        try {
+          this.fetchAbort = new AbortController()
+          const res = await postRaw('/audio/speech', { text: sentence }, this.fetchAbort.signal)
+          this.fetchAbort = null
+          if (this.aborted) return
+          const type = res.headers.get('content-type') || ''
+          if (res.ok && type.startsWith('audio/')) {
+            const blob = await res.blob()
+            if (this.aborted) return
+            this.anyServer = true
+            // Keep the blob so playback can decode its orb envelope (see
+            // attachSpeakEnvelope); the URL is what the <audio> element plays.
+            this.playQueue.push({ url: URL.createObjectURL(blob), blob })
+            this.startPlaybackIfIdle()
+            ok = true
+          }
+        } catch {
+          this.fetchAbort = null
+          if (this.aborted) return
+        }
       }
       // First failure with no server audio yet: stop trying and speak the whole
       // reply with the browser voice once it finishes (matches the whole-blob

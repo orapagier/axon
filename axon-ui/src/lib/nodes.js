@@ -3785,6 +3785,7 @@ export const NODE_TYPES = {
                     { name: 'Anthropic', value: 'anthropic' },
                     { name: 'Groq', value: 'groq' },
                     { name: 'Cerebras', value: 'cerebras' },
+                    { name: 'Mistral AI', value: 'mistral' },
                     { name: 'NVIDIA', value: 'nvidia' },
                     { name: 'OpenRouter', value: 'openrouter' },
                     { name: 'Ollama', value: 'ollama' },

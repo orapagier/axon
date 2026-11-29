@@ -1,0 +1,32 @@
+# Builds the browser-side TTS voice bundles (sherpa-onnx WebAssembly, one
+# emscripten package per voice) for deploy/build-browser-tts.sh to ship to the
+# server's static dir. Manual dispatch — the artifacts are voice bundles, not
+# per-commit build outputs.
+#
+# The build happens here rather than locally because emsdk (~2 GB toolchain)
+# plus the wasm link output don't fit comfortably next to a 98%-full dev disk,
+# and CI reproduces the toolchain pin (emsdk 4.0.23) exactly.
+name: browser-tts
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build sherpa-onnx WASM TTS voice bundles
+        run: bash deploy/build-browser-tts.sh --ci
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sherpa-tts
+          path: out/sherpa-tts
+          retention-days: 7
+          if-no-files-found: error

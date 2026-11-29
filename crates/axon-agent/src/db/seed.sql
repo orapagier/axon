@@ -167,7 +167,8 @@ INSERT OR IGNORE INTO settings VALUES
     ('tts.piper.length_scale',    '', 'float', 'Piper only: speaking pace (--length_scale, model default 1.0). Above 1 slows down, which usually sounds more natural — try 1.05–1.12; below 1 speeds up. Blank keeps the voice''s own default.', 'tts', datetime('now')),
     ('tts.piper.noise_scale',     '', 'float', 'Piper only: expressiveness / generator noise (--noise_scale, model default 0.667). Slightly higher adds pitch variation and life; too high gets warbly. Blank keeps the default.', 'tts', datetime('now')),
     ('tts.piper.noise_w',         '', 'float', 'Piper only: cadence variability, i.e. phoneme-width noise (--noise_w, model default 0.8). Higher varies rhythm/timing between words. Blank keeps the default.', 'tts', datetime('now')),
-    ('tts.piper.sentence_silence','', 'float', 'Piper only: seconds of pause after each sentence (--sentence_silence, model default 0.2). Raise for more breathing room between sentences. Blank keeps the default.', 'tts', datetime('now'));
+    ('tts.piper.sentence_silence','', 'float', 'Piper only: seconds of pause after each sentence (--sentence_silence, model default 0.2). Raise for more breathing room between sentences. Blank keeps the default.', 'tts', datetime('now')),
+    ('tts.prefer_local', '', 'bool', 'Local Piper speaks first: the hosted voices (role=tts pool models, tts.* settings) only get a reply when Piper is not installed or fails to synthesize. Off keeps the hosted-first order (pool → tts.* → Piper). The dashboard''s browser voice, when selected, always speaks before any of these.', 'tts', datetime('now'));
 
 -- CRM agent access. Read tools are always agent-callable; the write tools
 -- (create/update/delete/convert/archive/restore) are gated per-tool via the
