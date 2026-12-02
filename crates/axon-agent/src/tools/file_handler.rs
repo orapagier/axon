@@ -135,11 +135,50 @@ impl FileHandler {
             "DELETE FROM files WHERE path = ?1 AND id <> ?2",
             rusqlite::params![path, id],
         )?;
+        // A user-supplied file stays incoming even when a later tool/agent pass
+        // re-registers the same bytes (same hash → same id) as an output.
         conn.execute(
-            "INSERT OR REPLACE INTO files (id,filename,mime_type,path,direction,size_bytes,platform,chat_id,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,datetime('now'))",
+            "INSERT INTO files (id,filename,mime_type,path,direction,size_bytes,platform,chat_id,created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,datetime('now'))
+             ON CONFLICT(id) DO UPDATE SET
+                 filename    = excluded.filename,
+                 mime_type   = excluded.mime_type,
+                 path        = excluded.path,
+                 direction   = CASE WHEN files.direction = 'incoming' THEN 'incoming' ELSE excluded.direction END,
+                 size_bytes  = excluded.size_bytes,
+                 platform    = excluded.platform,
+                 chat_id     = excluded.chat_id,
+                 created_at  = excluded.created_at",
             rusqlite::params![id, filename, mime_type, path, direction, size as i64, platform, None::<String>],
         )?;
         Ok(())
+    }
+
+    /// Index files the user attached to a run (Telegram/Slack/Discord and
+    /// dashboard chat uploads) so they appear in the Files page's Incoming
+    /// bucket. The bytes are already staged; this only records them.
+    pub async fn register_incoming(
+        &self,
+        files: &[crate::files::AttachedFile],
+        platform: Option<String>,
+    ) {
+        for f in files {
+            let Ok(bytes) = tokio::fs::read(&f.local_path).await else {
+                continue;
+            };
+            let hash = format!("{:x}", Sha256::digest(&bytes));
+            let _ = self
+                .store_path(
+                    hash,
+                    f.original_name.clone(),
+                    f.local_path.clone(),
+                    f.mime_type.clone(),
+                    bytes.len(),
+                    platform.clone(),
+                    "incoming",
+                )
+                .await;
+        }
     }
 
     pub async fn store_file(
@@ -322,5 +361,63 @@ impl FileHandler {
             tracing::info!("Cleaned up {} old stored files", count);
         }
         Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn incoming_stays_incoming_when_the_same_bytes_are_reregistered() {
+        let db_path = std::env::temp_dir().join(format!(
+            "axon_file_handler_test_{}_{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pool = Arc::new(Pool::new(SqliteConnectionManager::file(&db_path)).unwrap());
+        pool.get()
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE files (
+                     id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime_type TEXT,
+                     path TEXT NOT NULL, direction TEXT NOT NULL, size_bytes INTEGER,
+                     platform TEXT, chat_id TEXT, created_at TEXT NOT NULL
+                 );",
+            )
+            .unwrap();
+
+        let handler = FileHandler::new(Arc::clone(&pool)).unwrap();
+        let args = |direction| {
+            (
+                "same-hash".to_string(),
+                "a.txt".to_string(),
+                "/staged/a.txt".to_string(),
+                "text/plain".to_string(),
+                1,
+                None,
+                direction,
+            )
+        };
+        let (id, name, path, mime, size, platform, dir) = args("incoming");
+        handler
+            .store_path(id, name, path, mime, size, platform, dir)
+            .await
+            .unwrap();
+        let (id, name, path, mime, size, platform, dir) = args("outgoing");
+        handler
+            .store_path(id, name, path, mime, size, platform, dir)
+            .await
+            .unwrap();
+
+        assert_eq!(handler.list("incoming").unwrap().len(), 1);
+        assert!(handler.list("outgoing").unwrap().is_empty());
+
+        drop(handler);
+        drop(pool);
+        let _ = std::fs::remove_file(&db_path);
     }
 }

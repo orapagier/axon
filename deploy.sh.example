@@ -275,7 +275,7 @@ if ! $SKIP_BUILD; then
     fi
 
     # ── Piper TTS voice models ── (ships the installer only; it downloads the
-    # binary + voice model directly on the server on first deploy, then skips
+    # voice models directly on the server on first deploy, then skips
     # already-installed files on every deploy after — see setup-piper.sh)
     if [ -f "deploy/setup-piper.sh" ]; then
         mkdir -p "$DIST_DIR/deploy"

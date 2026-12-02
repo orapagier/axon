@@ -238,6 +238,12 @@ const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0035_self_improvement.sql"),
         tolerant_dup_column: true,
     },
+    Migration {
+        version: 36,
+        name: "tts_prefer_local_default",
+        sql: include_str!("migrations/0036_tts_prefer_local_default.sql"),
+        tolerant_dup_column: false,
+    },
 ];
 
 const SEED_SQL: &str = include_str!("seed.sql");

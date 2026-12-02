@@ -208,8 +208,8 @@ Be gracious and respectful toward other faiths; never mock or condemn. If asked 
     pub fn backup_enabled(&self) -> bool {
         self.get_bool("backup.enabled", true)
     }
-    pub fn backup_retention_days(&self) -> i64 {
-        self.get_int("backup.retention_days", 14)
+    pub fn backup_keep_count(&self) -> i64 {
+        self.get_int("backup.keep_count", 3).max(1)
     }
     // Off-instance backup of workflow definitions to Google Drive
     // (see `crate::maintenance::run_workflow_drive_backup`). Opt-in — needs

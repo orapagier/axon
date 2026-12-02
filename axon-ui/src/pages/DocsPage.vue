@@ -56,7 +56,7 @@ const DOC_SECTIONS = [
           'Unauthenticated users are sent to Login view before any app modules are rendered.',
           'API helper automatically sends Authorization: Bearer <AXON_MASTER_KEY> for JSON calls.',
           '401 responses trigger key removal and force a clean reload to return to Login.',
-          'Websocket stream also receives the key via query string for live events.',
+          'The WebSocket authenticates with the Sec-WebSocket-Protocol: axon-ws.<key> subprotocol — the key never appears in a URL.',
         ],
       },
       {
@@ -127,6 +127,56 @@ const DOC_SECTIONS = [
           'Trace panel records execution metadata for auditability.',
           'Input auto-focus behavior keeps keyboard-first workflows fast.',
         ],
+      },
+    ],
+  },
+  {
+    id: 'voice-and-speech',
+    category: 'Chat',
+    title: 'Voice Input and Spoken Replies',
+    summary: 'The microphone path, the per-device engine, the server speech ladder, and how to install voices.',
+    tags: ['voice', 'tts', 'speech', 'piper', 'kokoro', 'stt', 'audio', 'on-device'],
+    blocks: [
+      {
+        type: 'paragraph',
+        text: 'Voice input records a clip in the browser and sends it to POST /api/audio/transcribe; the transcript becomes a normal chat message. Spoken replies stream back sentence by sentence from POST /api/audio/speech, so the first sentence plays while the rest of the answer is still being generated.',
+      },
+      {
+        type: 'bullet',
+        title: 'Speech ladder (first available rung wins)',
+        items: [
+          'On-device engine — optional native service on this computer at http://127.0.0.1:8765. Free, offline, ~0.1 s per warm sentence. Install with bash tools/local-tts/install.sh; it is per device and the dashboard never installs it for you.',
+          'Server Piper — free and offline; enabled by tts.piper.enabled (default on). The agent spawns the axon-local-tts worker and unloads it after tts.piper.idle_secs (default 600).',
+          'Cloud role="tts" pool — models tagged tts on the Models page, sticky for 90 seconds so one reply keeps one voice; rotates on rate limits and retries up to 3 times.',
+          'tts.* settings — the legacy single-provider fallback used when no tts-role model exists or the pool is exhausted.',
+          'Browser speech synthesis — the final fallback when no server TTS is usable.',
+        ],
+      },
+      {
+        type: 'bullet',
+        title: 'Per-device controls (Settings → Voice Replies)',
+        items: [
+          'On-device switch (on by default), voice, speaker, and speed are stored in this browser only — every device can differ.',
+          'If Chrome/Edge blocks the loopback probe, click Enable on-device engine (or Retry connection) and allow Local network access for the dashboard origin.',
+          'Installing a voice from the dashboard calls the local service\'s /voices/install; the server voice picker calls POST /api/audio/piper/install.',
+          'Local and server Piper WAVs are peak-normalized to about −0.3 dBFS; cloud audio is passed through unchanged.',
+        ],
+      },
+      {
+        type: 'table',
+        title: 'Audio endpoints',
+        columns: ['Endpoint', 'Purpose'],
+        rows: [
+          ['POST /api/audio/transcribe', 'Speech-to-text for dashboard voice input and messaging voice notes.'],
+          ['POST /api/audio/speech', 'Server speech ladder: Piper → tts pool → tts.* settings.'],
+          ['POST /api/audio/models', 'List STT/TTS models at a base URL for the pickers.'],
+          ['POST /api/audio/piper/install', 'Install a server-side Piper voice by catalogue id.'],
+          ['Local /health, /voices, /voices/install, /speak', 'The optional on-device service (127.0.0.1:8765).'],
+        ],
+      },
+      {
+        type: 'note',
+        text: 'Docs: tools/local-tts/README.md covers per-device installation, voice overrides, systemd/launch-at-login, and troubleshooting. The server installer is deploy/setup-piper.sh.',
       },
     ],
   },
@@ -676,6 +726,7 @@ const DOC_SECTIONS = [
           ['Workflows', '/workflows, /workflows/{id}/runs, /workflow-runs/{runId}', 'Graph persistence and execution telemetry'],
           ['Services', '/mcp, /ssh_servers, /websearch/accounts, /integrations/status', 'Integration setup and account state'],
           ['Files', '/files/incoming, /files/outgoing, /upload, /download', 'Asset transfer and retrieval'],
+          ['Audio', '/audio/transcribe, /audio/speech, /audio/models, /audio/piper/install', 'Voice input, spoken replies, model pickers, and Piper voice install'],
           ['Settings', '/settings, /patterns, /patterns/test', 'Runtime configuration and router behavior'],
         ],
       },

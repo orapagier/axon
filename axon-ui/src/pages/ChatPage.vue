@@ -17,7 +17,7 @@ import {
 } from '../lib/voiceprompts.js'
 import { buildTtsEnvelope, readLevel } from '../lib/audioLevel.js'
 import { loadVoiceTuning, saveVoiceTuning, VOICE_TUNING_RANGES, VOICE_TUNING_DEFAULTS } from '../lib/voiceTuning.js'
-import { browserVoiceEnabled, synthBlob } from '../lib/ttsBrowser.js'
+import { probeLocal, synthLocal } from '../lib/ttsLocal.js'
 import SearchInput from '../components/SearchInput.vue'
 import VoiceOrb from '../components/VoiceOrb.vue'
 import EnrollWakeWord from '../components/EnrollWakeWord.vue'
@@ -537,8 +537,11 @@ async function send() {
 async function sendMessage(msg, voice) {
   if (!msg || disabled.value) return
   // A new turn takes over the speaker: retire any reply still being read aloud
-  // so its tail can't play over — or fire a follow-up during — the new run.
+  // (the live voice-reply stream AND a manual read-aloud, which streams its own
+  // sentence queue) so its unspoken sentences can't keep playing into — or over
+  // — the new run.
   abortStreamingSpeech()
+  abortReadAloud()
   speakReplyOnDone = voice
   if (!currentSessionId.value) newChat()
 
@@ -622,6 +625,7 @@ function cancelRun() {
   }
   speakReplyOnDone = false
   abortStreamingSpeech()
+  abortReadAloud()
   stopPrompt()
 }
 
@@ -1282,7 +1286,6 @@ const audioSupported = typeof Audio !== 'undefined'
 const canSpeak = ttsSupported || audioSupported
 const speakingIdx = ref(-1)
 let speakSeq = 0 // bumping this invalidates any in-flight synthesis
-let speakAbort = null // aborts the in-flight /audio/speech fetch on stop
 let audioEl = null
 let audioUrl = null
 let synthUtterance = null // pinned: Chrome goes silent if the utterance is GC'd
@@ -1369,9 +1372,17 @@ function plainTextForSpeech(md) {
     .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
     .replace(/^#{1,6}\s+/gm, '')
-    .replace(/[*_~>#]/g, '')
+    .replace(/[*_~>#`]/g, '')
     .replace(/\s+/g, ' ')
     .trim()
+}
+
+// True when a sentence fragment is worth synthesizing: it must contain at
+// least one letter or number, so emoji-only or pure-punctuation fragments
+// ("🎉", "* * *") can't reach an engine and read as garbage (or trip the
+// fallback logic with a weird failure).
+function speakableFragment(s) {
+  return !!s && /[\p{L}\p{N}]/u.test(s)
 }
 
 function releaseAudio() {
@@ -1391,11 +1402,8 @@ function stopSpeaking() {
   followupEligible = false
   stopPrompt()
   abortStreamingSpeech()
+  abortReadAloud()
   speakSeq += 1
-  if (speakAbort) {
-    speakAbort.abort()
-    speakAbort = null
-  }
   releaseAudio()
   clearSpeakEnvelope()
   if (ttsSupported) window.speechSynthesis.cancel()
@@ -1403,10 +1411,9 @@ function stopSpeaking() {
   speakingIdx.value = -1
 }
 
-// Shared reply playback for a synthesized blob (server TTS or the browser
-// voice from ttsBrowser.js): wires the hands-free orb envelope and the
-// natural-end/error handlers, then plays. Only a played-to-the-end reply may
-// open the follow-up window; an error never does.
+// Shared reply playback for a synthesized server-TTS blob: wires the
+// hands-free orb envelope and the natural-end/error handlers, then plays. Only
+// a played-to-the-end reply may open the follow-up window; an error never does.
 async function playReplyBlob(idx, blob) {
   audioUrl = URL.createObjectURL(blob)
   audioEl = new Audio(audioUrl)
@@ -1506,66 +1513,60 @@ async function toggleSpeak(idx) {
   stopSpeaking()
   const text = plainTextForSpeech(messages.value[idx]?.text)
   if (!text) return
-  const seq = speakSeq
   speakingIdx.value = idx
   // Remember the reply we're about to speak so a capture that echoes it back
   // can be dropped by isSelfEcho() instead of answered.
   lastSpokenText = text
 
   if (audioSupported) {
-    try {
-      speakAbort = new AbortController()
-      // Browser voice first (per-device, ttsBrowser.js): synthesis runs on this
-      // machine, so the server never does voice work. Null on any failure
-      // (bundle not deployed, engine error, abort) → the server ladder below.
-      if (browserVoiceEnabled()) {
-        const local = await synthBlob(text, { signal: speakAbort.signal })
-        if (seq !== speakSeq) return // stopped while synthesizing
-        if (local) {
-          await playReplyBlob(idx, local)
+    // Stream the finished reply through the same sentence-splitting playback
+    // the live token stream uses: each sentence synthesizes on its own, so
+    // speech starts after one sentence instead of after the whole reply
+    // (a long one-blob request used to take minutes or time out entirely).
+    readAloudSpeech = new StreamingSpeech(
+      idx,
+      () => {
+        // Natural end — same terminal bookkeeping as playReplyBlob.
+        const followup = followupEligible
+        stopSpeaking()
+        if (followup) {
+          handsFreePhase.value = 'thinking'
+          startFollowupCapture()
+        } else {
+          endHandsFree()
+        }
+      },
+      (whole) => {
+        // Neither the local engine nor server TTS worked → browser voice.
+        const text = plainTextForSpeech(whole)
+        if (!text) {
+          stopSpeaking()
           return
         }
-      }
-      const res = await postRaw('/audio/speech', { text }, speakAbort.signal)
-      const type = res.headers.get('content-type') || ''
-      if (res.ok && type.startsWith('audio/')) {
-        const blob = await res.blob()
-        if (seq !== speakSeq) return // stopped while synthesizing
-        await playReplyBlob(idx, blob)
-        return
-      }
-      // Non-audio answer — say why once, or a dead tts.* config is
-      // indistinguishable from the fallback voice.
-      let detail = ''
-      try {
-        detail = (await res.json())?.error || ''
-      } catch {
-        // proxy HTML error page or empty body — status alone will have to do
-      }
-      console.warn(`Server TTS unavailable (${res.status}): ${detail || 'no detail'}`)
-      const ttsMsg = detail
-        ? `Server TTS error: ${detail}`
-        : `Server TTS unavailable (HTTP ${res.status}) — using the browser voice instead.`
-      // Every failure lands in the bell log; the toast still fires only once
-      // per session so a dead tts.* config doesn't nag on every click.
-      addNotification(ttsMsg, false)
-      if (!ttsFailureToasted) {
-        ttsFailureToasted = true
-        toast(ttsMsg, false)
-      }
-    } catch {
-      // Aborted, network failure, or blocked autoplay — clean up whatever the
-      // attempt allocated; the seq guard below decides whether to fall back.
-      // A user stop (seq bumped) is not an error; anything else is bell-only —
-      // the browser-voice fallback keeps the moment itself quiet.
-      if (seq === speakSeq) {
-        releaseAudio()
-        addNotification('Server TTS request failed (network or playback) — using the browser voice instead.', false)
-      }
-    }
-    if (seq !== speakSeq) return // user hit stop during the attempt
+        lastSpokenText = text
+        speakingIdx.value = idx
+        speakWithSynthesis(idx, text)
+      },
+    )
+    readAloudSpeech.append(text)
+    readAloudSpeech.finish()
+    return
   }
   speakWithSynthesis(idx, text)
+}
+
+// Read-aloud of an already-finished message, when not using the live stream.
+// Kept separate from `streamingSpeech` (the live voice-reply stream) so the two
+// can never fight over one controller; stopSpeaking tears both down.
+let readAloudSpeech = null
+function abortReadAloud() {
+  if (!readAloudSpeech) return
+  const s = readAloudSpeech
+  readAloudSpeech = null
+  s.abort()
+  // Mirror abortStreamingSpeech: a torn-down read-aloud must not leave its
+  // message marked as the one speaking (it gates followupClear() and the orb).
+  if (speakingIdx.value === s.idx) speakingIdx.value = -1
 }
 
 // ── Streaming read-aloud (spoken while the reply is still being written) ─────
@@ -1655,7 +1656,7 @@ class StreamingSpeech {
     while ((i = nextSpeechBoundary(this.buf)) >= 0) {
       const sentence = this.buf.slice(0, i).trim()
       this.buf = this.buf.slice(i)
-      if (sentence) this.pending.push(sentence)
+      if (speakableFragment(sentence)) this.pending.push(sentence)
     }
     this.pumpSynth()
   }
@@ -1669,7 +1670,7 @@ class StreamingSpeech {
     }
     const tail = this.buf.trim()
     this.buf = ''
-    if (tail) this.pending.push(tail)
+    if (speakableFragment(tail)) this.pending.push(tail)
     this.pumpSynth()
     this.maybeFinish()
   }
@@ -1714,24 +1715,20 @@ class StreamingSpeech {
     while (this.pending.length && !this.aborted && !this.serverDown) {
       const sentence = this.pending.shift()
       let ok = false
-      // Browser voice first (per-device, ttsBrowser.js): synthesis runs on
-      // this machine — the server does no voice work. A miss (bundle not
-      // deployed, engine error) falls through to the server below. A success
-      // counts as anyServer so one odd failure can't flip the whole reply to
-      // the fallback voice.
-      if (browserVoiceEnabled()) {
-        this.fetchAbort = new AbortController()
-        const local = await synthBlob(sentence, { signal: this.fetchAbort.signal })
-        this.fetchAbort = null
-        if (this.aborted) return
-        if (local) {
-          ok = true
-          this.anyServer = true
-          // Keep the blob so playback can decode its orb envelope (see
-          // attachSpeakEnvelope); the URL is what the <audio> element plays.
-          this.playQueue.push({ url: URL.createObjectURL(local), blob: local })
-          this.startPlaybackIfIdle()
-        }
+      // Local native engine first (this device, if running). A miss — no
+      // daemon, timeout, engine error — falls through to the server below.
+      // The engine gets markdown-stripped text (the server strips its own).
+      this.fetchAbort = new AbortController()
+      const local = await synthLocal(plainTextForSpeech(sentence), { signal: this.fetchAbort.signal })
+      this.fetchAbort = null
+      if (this.aborted) return
+      if (local) {
+        ok = true
+        this.anyServer = true
+        // Keep the blob so playback can decode its orb envelope (see
+        // attachSpeakEnvelope); the URL is what the <audio> element plays.
+        this.playQueue.push({ url: URL.createObjectURL(local), blob: local })
+        this.startPlaybackIfIdle()
       }
       if (!ok) {
         try {
@@ -1931,6 +1928,9 @@ onMounted(async () => {
   unsubscribeWs = subscribe(handleWsEvent)
   window.addEventListener('keydown', onWindowKeydown)
   document.addEventListener('visibilitychange', onVisibilityChange)
+  // Detect an optional local native TTS service once per visit, so the first
+  // spoken reply doesn't pay the probe.
+  probeLocal()
   // Wake word survives reloads: getUserMedia without a gesture is allowed once
   // mic permission is granted; if it was revoked, startWake's catch turns the
   // toggle back off.

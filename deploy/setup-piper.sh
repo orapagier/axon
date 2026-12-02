@@ -1,20 +1,30 @@
 #!/bin/bash
 #
-# Installs the Piper offline TTS engine (binary + voice models) into Axon's
-# data dir, so `tts.base_url = "piper"` (Settings → Voice Replies) works.
-# Idempotent — safe to re-run, skips whatever's already installed. Bundled and
-# auto-run (with the en_US-hfc_female-medium default) by deploycham.sh,
-# deployaxongcp.sh, and deploy.sh.example after every deploy. Run it directly
-# for local dev or to add extra voices beyond that default:
+# Installs the Piper offline TTS voices into Axon's data dir, so server-side
+# spoken replies work (Settings → Voice Replies → tts.piper.enabled). Synthesis
+# runs in the `axon-local-tts --stdio` worker process that the agent spawns on
+# demand (sherpa-onnx driving the voice models); there is no standalone engine
+# binary to install, only voice model directories (each a sherpa-onnx
+# `tts-models` release tarball extracted as-is). The same worker binary is the
+# optional on-device engine — see tools/local-tts/README.md. Idempotent — safe
+# to re-run, skips voices already installed. Bundled and auto-run (with the
+# en_US-hfc_female-medium default) by deployaxongcp.sh after every deploy. Run
+# it directly for local dev or to add extra voices beyond that default:
 #   local dev (Git Bash):  bash deploy/setup-piper.sh
 #   server (over SSH):     ssh user@host 'bash -s' < deploy/setup-piper.sh
 #
 # Voice ids to install are given as args (default: en_US-hfc_female-medium).
-# Browse more at https://huggingface.co/rhasspy/piper-voices — id format is
-# <lang>_<REGION>-<name>-<quality>, e.g. en_US-lessac-medium.
+# Browse more at https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models
+# — tarball names are vits-piper-<lang>_<REGION>-<name>-<quality>, e.g.
+# vits-piper-en_US-lessac-medium.tar.bz2. (The old rhasspy/piper-voices HF
+# layout no longer works: the 2023 piper binary it was built for is dead, and
+# current HF voice exports are incompatible with it anyway.)
+#
+# Upgrading from the old binary-based install: the previous files at
+# <data>/piper (the piper exe, .so/.dll libs, *.onnx voice files) are simply
+# ignored by the new engine; delete them after extracting at least one voice.
 set -e
 
-PIPER_RELEASE="2023.11.14-2"
 VOICES=("$@")
 if [ ${#VOICES[@]} -eq 0 ]; then
     VOICES=("en_US-hfc_female-medium")
@@ -34,65 +44,39 @@ fi
 PIPER_DIR="$DATA_DIR/piper"
 MODELS_DIR="$PIPER_DIR/models"
 mkdir -p "$MODELS_DIR"
-echo "Installing into: $PIPER_DIR"
-
-# ── Binary (skip if already present — re-run to add voices without re-fetching) ──
-BIN="$PIPER_DIR/piper"
-case "$(uname -s)" in
-    MINGW*|MSYS*|CYGWIN*) BIN="$PIPER_DIR/piper.exe"; ASSET="piper_windows_amd64.zip" ;;
-    Darwin) [ "$(uname -m)" = "arm64" ] && ASSET="piper_macos_aarch64.tar.gz" || ASSET="piper_macos_x64.tar.gz" ;;
-    *) [ "$(uname -m)" = "aarch64" ] && ASSET="piper_linux_aarch64.tar.gz" || ASSET="piper_linux_x86_64.tar.gz" ;;
-esac
-
-if [ -f "$BIN" ]; then
-    echo "Binary already installed: $BIN"
-else
-    echo "Downloading $ASSET (release $PIPER_RELEASE)..."
-    TMP="$(mktemp -d)"
-    URL="https://github.com/rhasspy/piper/releases/download/$PIPER_RELEASE/$ASSET"
-    curl -sL --fail -o "$TMP/piper.archive" "$URL"
-    case "$ASSET" in
-        *.zip) unzip -q "$TMP/piper.archive" -d "$TMP" ;;
-        *.tar.gz) tar -xzf "$TMP/piper.archive" -C "$TMP" ;;
-    esac
-    # The archive extracts a top-level "piper/" folder; its contents (the exe
-    # plus sibling .dll/.so libs + espeak-ng-data/) must sit directly in
-    # PIPER_DIR since the binary loads them from its own directory.
-    cp -r "$TMP"/piper/* "$PIPER_DIR/"
-    rm -rf "$TMP"
-    chmod +x "$BIN" 2>/dev/null || true
-    echo "Installed binary: $BIN"
-fi
+echo "Installing into: $MODELS_DIR"
 
 # ── Voice models ──
-# Downloads land in .part files and are renamed only after BOTH succeed, so an
-# interrupted run never leaves a half-voice behind (the agent lists a voice
-# only when the .onnx has its .onnx.json sidecar — see tts::piper_voices_in).
+# Each voice is one tarball extracted into its own subdirectory (model.onnx +
+# tokens.txt + espeak-ng-data/ — exactly what tts::piper_voices_in scans for).
+# Downloads land in a .part file and the voice directory is renamed into place
+# only after the archive verifies, so an interrupted run never leaves a
+# half-voice behind.
 for voice in "${VOICES[@]}"; do
-    onnx="$MODELS_DIR/$voice.onnx"
-    if [ -f "$onnx" ] && [ -f "$onnx.json" ]; then
+    dest="$MODELS_DIR/$voice"
+    if [ -f "$dest/tokens.txt" ] && ls "$dest"/*.onnx >/dev/null 2>&1; then
         echo "Voice already installed: $voice"
         continue
     fi
-    locale="${voice%%-*}"          # e.g. en_US
-    lang="${locale%%_*}"           # e.g. en
-    rest="${voice#*-}"             # e.g. hfc_female-medium
-    tier="${rest##*-}"             # e.g. medium
-    name="${rest%-*}"              # e.g. hfc_female
-    base="https://huggingface.co/rhasspy/piper-voices/resolve/main/$lang/$locale/$name/$tier"
+    url="https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-$voice.tar.bz2"
+    tmp="$(mktemp -d)"
     echo "Downloading voice $voice..."
-    if curl -sL --fail -o "$onnx.part" "$base/$voice.onnx" &&
-       curl -sL --fail -o "$onnx.json.part" "$base/$voice.onnx.json"; then
-        mv "$onnx.part" "$onnx"
-        mv "$onnx.json.part" "$onnx.json"
+    if curl -sL --fail -o "$tmp/voice.tar.bz2" "$url"; then
+        tar -xjf "$tmp/voice.tar.bz2" -C "$tmp"
+        # The archive extracts a single top-level dir (e.g.
+        # vits-piper-en_US-lessac-medium/); move it into place under the
+        # user-facing voice id.
+        mv "$tmp"/vits-piper-* "$dest"
+        rm -rf "$tmp"
         echo "Installed voice: $voice"
     else
-        rm -f "$onnx.part" "$onnx.json.part"
-        echo "Failed to download voice: $voice (check the id spelling)" >&2
+        rm -rf "$tmp"
+        echo "Failed to download voice: $voice (check the id spelling — see the tts-models release page)" >&2
         exit 1
     fi
 done
 
 echo ""
-echo "Done. In Settings -> Voice Replies, set tts.base_url = piper and pick a"
-echo "voice from the tts.model dropdown (or type one of: ${VOICES[*]})."
+echo "Done. Server Piper speaks installed voices automatically while"
+echo "tts.piper.enabled is on. Pick the voice under Settings -> Voice Replies"
+echo "(tts.piper.voice; installed: ${VOICES[*]})."

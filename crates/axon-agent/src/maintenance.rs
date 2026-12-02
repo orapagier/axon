@@ -292,28 +292,30 @@ fn secure_live_db_files(axon_db_path: &Path) {
     }
 }
 
-/// Delete backup files older than `retention_days` in `dir`, matching either
-/// naming convention (`axon-backup-*.db` / `crm-backup-*.db`). Age is judged
-/// by file mtime, not the timestamp embedded in the filename, so a restored
-/// or copied-in backup ages out normally too.
-fn prune_old_backups(dir: &Path, retention_days: i64) -> usize {
-    let cutoff = std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(
-        retention_days.max(0) as u64 * 86400,
-    ));
-    let Some(cutoff) = cutoff else {
-        return 0;
-    };
-
+/// Keep only the newest `keep` backup files per naming convention
+/// (`axon-backup-*.db` / `crm-backup-*.db`) in `dir`. Age is judged by file
+/// mtime, not the timestamp embedded in the filename, so a restored or
+/// copied-in backup ages out normally too. Each database is capped separately
+/// so a burst of manual CRM backups can never evict the last axon.db snapshot.
+fn prune_old_backups(dir: &Path, keep: i64) -> usize {
+    let keep = keep.max(1) as usize;
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
-    let mut pruned = 0;
+
+    let mut groups: std::collections::HashMap<&'static str, Vec<(PathBuf, std::time::SystemTime)>> =
+        std::collections::HashMap::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if !name.ends_with(".db")
-            || !(name.starts_with("axon-backup-") || name.starts_with("crm-backup-"))
-        {
+        let family = if name.starts_with("axon-backup-") {
+            "axon"
+        } else if name.starts_with("crm-backup-") {
+            "crm"
+        } else {
+            continue;
+        };
+        if !name.ends_with(".db") {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -322,12 +324,20 @@ fn prune_old_backups(dir: &Path, retention_days: i64) -> usize {
         let Ok(modified) = meta.modified() else {
             continue;
         };
-        if modified < cutoff {
-            match std::fs::remove_file(entry.path()) {
+        groups
+            .entry(family)
+            .or_default()
+            .push((entry.path(), modified));
+    }
+
+    let mut pruned = 0;
+    for (_, mut files) in groups {
+        // Newest first; path breaks same-mtime ties deterministically.
+        files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+        for (path, _) in files.into_iter().skip(keep) {
+            match std::fs::remove_file(&path) {
                 Ok(()) => pruned += 1,
-                Err(e) => {
-                    tracing::warn!("Backup: failed to prune {}: {}", entry.path().display(), e)
-                }
+                Err(e) => tracing::warn!("Backup: failed to prune {}: {}", path.display(), e),
             }
         }
     }
@@ -336,13 +346,13 @@ fn prune_old_backups(dir: &Path, retention_days: i64) -> usize {
 
 /// Back up `axon.db` (`VACUUM INTO`) and `crm.db` (via
 /// `axon_crm::records::backup_db`) into `axon_core::data_files_dir()`, then
-/// prune backups older than `retention_days`. The `axon.db` half is blocking
-/// SQLite work and runs off the async runtime; the `crm.db` half is native
-/// sqlx-async, so it's awaited directly.
+/// keep only the newest `keep` backups per database. The `axon.db` half is
+/// blocking SQLite work and runs off the async runtime; the `crm.db` half is
+/// native sqlx-async, so it's awaited directly.
 pub async fn run_backup(
     db: Arc<Pool<SqliteConnectionManager>>,
     axon_db_path: PathBuf,
-    retention_days: i64,
+    keep: i64,
 ) -> anyhow::Result<BackupStats> {
     let mut stats = BackupStats::default();
     let dir = axon_core::data_files_dir();
@@ -393,7 +403,7 @@ pub async fn run_backup(
     secure_live_db_files(&axon_db_path);
 
     // ── prune ──────────────────────────────────────────────────────────────
-    stats.pruned = tokio::task::spawn_blocking(move || prune_old_backups(&dir, retention_days))
+    stats.pruned = tokio::task::spawn_blocking(move || prune_old_backups(&dir, keep))
         .await
         .unwrap_or(0);
 
@@ -959,26 +969,50 @@ mod tests {
     }
 
     #[test]
-    fn prune_old_backups_removes_only_stale_matching_files() {
+    fn prune_old_backups_keeps_only_newest_per_database() {
         let dir = temp_dir("prune");
 
-        // Old, matching prefix — should be pruned.
-        touch_with_age(&dir.join("axon-backup-20250101-000000.db"), 20 * 86400);
-        touch_with_age(&dir.join("crm-backup-20250101-000000.db"), 20 * 86400);
-        // Recent, matching prefix — should survive.
-        touch_with_age(&dir.join("axon-backup-20260101-000000.db"), 86400);
-        // Old but non-matching name/extension — must be left alone (shared dir
-        // with regular staged Files-page uploads).
+        // 5 axon + 4 crm backups with distinct ages; keep 3 of each.
+        for i in 0..5u64 {
+            touch_with_age(
+                &dir.join(format!("axon-backup-2026010{i}-000000.db")),
+                (5 - i) * 86400,
+            );
+        }
+        for i in 0..4u64 {
+            touch_with_age(
+                &dir.join(format!("crm-backup-2026010{i}-000000.db")),
+                (4 - i) * 86400,
+            );
+        }
+        // Non-matching name/extension — must be left alone (shared dir with
+        // regular staged Files-page uploads).
         touch_with_age(&dir.join("some-user-upload.pdf"), 20 * 86400);
         touch_with_age(&dir.join("axon-backup-old-not-db.txt"), 20 * 86400);
 
-        let pruned = prune_old_backups(&dir, 14);
-        assert_eq!(pruned, 2);
-        assert!(!dir.join("axon-backup-20250101-000000.db").exists());
-        assert!(!dir.join("crm-backup-20250101-000000.db").exists());
-        assert!(dir.join("axon-backup-20260101-000000.db").exists());
+        let pruned = prune_old_backups(&dir, 3);
+        assert_eq!(pruned, 3, "2 old axon + 1 old crm");
+        for i in 0..2u64 {
+            assert!(!dir
+                .join(format!("axon-backup-2026010{i}-000000.db"))
+                .exists());
+        }
+        assert!(!dir.join("crm-backup-20260100-000000.db").exists());
+        for i in 2..5u64 {
+            assert!(dir
+                .join(format!("axon-backup-2026010{i}-000000.db"))
+                .exists());
+        }
+        for i in 1..4u64 {
+            assert!(dir
+                .join(format!("crm-backup-2026010{i}-000000.db"))
+                .exists());
+        }
         assert!(dir.join("some-user-upload.pdf").exists());
         assert!(dir.join("axon-backup-old-not-db.txt").exists());
+
+        // Under the cap: nothing more is pruned.
+        assert_eq!(prune_old_backups(&dir, 3), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

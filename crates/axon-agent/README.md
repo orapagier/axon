@@ -36,30 +36,33 @@ A beautiful, mobile-friendly **Axum HTTP Web Dashboard** that grants total overs
 - **Memory & Log Viewer**: Live WebSocket connection broadcasting reasoning queues and tool evaluations seamlessly. Directly interact with Axon via the Dashboard Sandbox UI.
 - **Agent Prompts**: Dynamically swap out the deep underlying System Prompts overriding Axon's behavior in real-time.
 
+### 🔊 Spoken Replies
+The Chat page reads answers aloud sentence by sentence through a fallback ladder: an optional **on-device engine** on the browsing machine (`tools/local-tts`, Piper/Kokoro via sherpa-onnx) → **server Piper** (`tts.piper.enabled`) → a sticky cloud **`role = "tts"`** pool → legacy `tts.*` settings → the browser's built-in voice. Each rung can be switched off; a missing or failing rung falls through without blocking the reply. See the main [README spoken-replies section](../../README.md#spoken-replies--the-speech-ladder).
+
 ---
 
 ## 🚀 Getting Started
 
 ### Prerequisites
-- **Rust Toolchain**: 1.70+
-- **SQLite3**: For short-term caching & configuration databases.
-- **Qdrant**: A running Qdrant Vector instance (Local or Cloud) for Deep Memory clustering.
+- **Rust Toolchain**: 1.88+
+- **SQLite**: bundled through the Rust crate — no separate install needed.
+- **Qdrant**: a running instance (local or cloud) for long-term memory; optional for a first run.
 
 ### Environment & Configuration
-Axon's dashboard manages all internal logic natively, but you can bootstrap your environment variables via a standard `.env` configuration mapping your foundational variables (like `PORT` and `QDRANT_URL`).
+Axon's dashboard manages all internal logic natively, but you can bootstrap your environment variables via a standard `.env` configuration mapping your foundational variables (like `AXON_PORT`, `AXON_MASTER_KEY`, and `QDRANT_URL`).
 
 ### Build & Run
 ```bash
 cargo build --release
 cargo run --release
 ```
-_By default, the dashboard and API listeners will map to `127.0.0.1:3000`._
+_The dashboard and API bind `0.0.0.0:${AXON_PORT}` (default `3000`) so they are reachable from other devices. Set `AXON_MASTER_KEY` before the first boot; put the agent behind TLS (or a firewall/VPN) if it is exposed beyond localhost. See the main [README security section](../../README.md#-security)._
 
 ---
 
-## 🔒 Security & Sandboxing
+## 🔒 Security
 
-Axon is built with deep guardrails against standard LLM exploitation vectors:
-- **Command Sanitization**: Native shell and SSH tools execute hard-coded regex restrictions forbidding destructive command structures (e.g. `rm -rf`, `chmod`, `chown`) natively without requiring LLM cooperation.
-- **Encryption**: All API keys, SSH Tokens, and Private Keys supplied via the Dashboard are inherently encrypted using robust Rust crypto wrappers prior to striking the SQLite disk.
-- **Sandboxed Execution**: Background pipelines securely lock execution threads using explicit Mutex structures to prevent parallel race conditions mapping out to standard system architecture.
+- **Auth:** every `/api/*` route and `/ws` requires `AXON_MASTER_KEY`; boot refuses to start without it unless `AXON_DEV=1`. REST clients send `Authorization: Bearer …`; the browser WebSocket offers the key as the `axon-ws.<key>` subprotocol.
+- **Encryption:** API keys, SSH credentials, and MCP keys are encrypted with AES-256-GCM before they reach SQLite. Current `v4` values use one scrypt-derived KEK per process (fixed app salt) plus a fresh nonce per value; older `v3`/`v2` values are read and migrated to `v4` on boot or key rotation.
+- **Command guard, not a sandbox:** `shell_tool` refuses catastrophic commands (recursive deletes of `/` or `$HOME`, `mkfs`, raw `dd`, recursive `chmod`/`chown`, account/firewall changes) but ordinary commands run as the Axon process user. **Run Axon unprivileged.**
+- **Webhooks:** provider webhooks are signature/verification checked where the provider supports it (Facebook HMAC, Telegram secret token); OAuth callbacks and media routes are public by design.

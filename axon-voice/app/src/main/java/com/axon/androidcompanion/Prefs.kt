@@ -2,7 +2,6 @@ package com.axon.androidcompanion
 
 import android.content.Context
 import java.io.File
-import java.net.URLEncoder
 import java.util.UUID
 
 /**
@@ -13,9 +12,9 @@ class Prefs(ctx: Context) {
     private val sp = ctx.getSharedPreferences("axon", Context.MODE_PRIVATE)
 
     var baseUrl: String
-        get() = (sp.getString("base_url", "") ?: "").trim().trimEnd('/')
+        get() = normalizeBaseUrl(sp.getString("base_url", "") ?: "")
         set(v) {
-            sp.edit().putString("base_url", v.trim().trimEnd('/')).apply()
+            sp.edit().putString("base_url", normalizeBaseUrl(v)).apply()
         }
 
     var masterKey: String
@@ -112,10 +111,32 @@ class Prefs(ctx: Context) {
     val configured: Boolean
         get() = baseUrl.isNotEmpty() && masterKey.isNotEmpty()
 
-    /** ws(s)://host/ws?api_key=… — the WS upgrade can't carry headers from OkHttp
-     *  to axum's extractor, so auth rides the query string like the dashboard. */
+    /** ws(s)://host/ws — the key rides in the Sec-WebSocket-Protocol header
+     *  (ChatSocket), never in the URL: the server no longer accepts `?api_key=`
+     *  and keeps the key out of proxy/access logs. */
     fun wsUrl(): String {
-        val ws = baseUrl.replaceFirst("http", "ws")
-        return "$ws/ws?api_key=" + URLEncoder.encode(masterKey, "UTF-8")
+        val base = baseUrl
+        val ws = when {
+            base.startsWith("https://") -> "wss://" + base.removePrefix("https://")
+            base.startsWith("http://") -> "ws://" + base.removePrefix("http://")
+            else -> return ""
+        }
+        return "$ws/ws"
     }
+}
+
+/** Accept "host:3000" / "axon.example.com" typed without a scheme. IPs and
+ *  local hosts default to http (the usual LAN/plain-port setup); a bare
+ *  domain defaults to https. An explicit scheme is left untouched. */
+internal fun normalizeBaseUrl(raw: String): String {
+    val url = raw.trim().trimEnd('/')
+    if (url.isEmpty()) return ""
+    if (url.startsWith("http://", true)) return "http://" + url.substring(7)
+    if (url.startsWith("https://", true)) return "https://" + url.substring(8)
+    val host = url.substringBefore('/').substringBefore(':')
+    val plain = host == "localhost" ||
+        host.startsWith("127.") || host.startsWith("10.") ||
+        host.startsWith("192.168.") || host.startsWith("172.") ||
+        host.matches(Regex("""\d{1,3}(\.\d{1,3}){3}"""))
+    return (if (plain) "http://" else "https://") + url
 }

@@ -645,11 +645,11 @@ async fn main() -> anyhow::Result<()> {
                 tracing::debug!("Backup sweep disabled (backup.enabled=false)");
                 continue;
             }
-            let retention_days = backup_settings.backup_retention_days();
+            let keep = backup_settings.backup_keep_count();
             match axon::maintenance::run_backup(
                 backup_db.clone(),
                 backup_axon_db_path.clone(),
-                retention_days,
+                keep,
             )
             .await
             {

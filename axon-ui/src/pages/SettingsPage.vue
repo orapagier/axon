@@ -5,7 +5,18 @@ import { toast } from '../lib/toast.js'
 import { useHeaderSearch } from '../lib/headerSearch.js'
 import SearchableSelect from '../components/SearchableSelect.vue'
 import SelfImprovementPanel from '../components/SelfImprovementPanel.vue'
-import { listBrowserVoices, browserVoiceId, setBrowserVoice, synthBlob } from '../lib/ttsBrowser.js'
+import {
+  localTtsConfig,
+  localTtsEnabled,
+  setLocalTtsEnabled,
+  setLocalTtsUrl,
+  setLocalTtsVoice,
+  setLocalTtsSid,
+  setLocalTtsSpeed,
+  listLocalVoices,
+  installLocalVoice,
+  localNetworkPermission,
+} from '../lib/ttsLocal.js'
 
 const byCategory = ref({})
 const settingsSearch = ref('')
@@ -20,7 +31,7 @@ const retentionResult = ref('')
 
 const CATEGORY_META = {
   agent: { title: 'Agent', description: 'Core agent-loop behavior: iteration and correction budgets, run/tool timeouts, tool scope, reasoning effort, temperature, token caps, and the system prompt.' },
-  backup: { title: 'Backups', description: 'Daily local snapshots of axon.db and crm.db (VACUUM INTO), written to the Files page directory and pruned after the configured retention. These are on-instance only — copying them off the server is the operator’s responsibility.' },
+  backup: { title: 'Backups', description: 'Daily local snapshots of axon.db and crm.db (VACUUM INTO), written to the Files page directory. Only the newest few are kept per database. These are on-instance only — copying them off the server is the operator’s responsibility.' },
   crm: { title: 'CRM', description: 'CRM behavior. Chat-agent write access (create/update/delete/convert/archive) is gated per-tool on the Tools page, not here — reads are always available to the agent.' },
   embedder: { title: 'Embeddings', description: 'OpenAI-compatible embeddings provider powering the semantic tool-routing tier and long-term memory recall.' },
   instagram: { title: 'Instagram Publishing', description: 'Media hosting URLs, bind address, TTL, and image/video processing waits.' },
@@ -30,7 +41,7 @@ const CATEGORY_META = {
   router: { title: 'Router', description: 'Model failover behavior and the pattern → embedding → LLM tool-routing tiers.' },
   scheduler: { title: 'Scheduler', description: 'Background jobs, polling cadence, and automation timing.' },
   stt: { title: 'Voice Input', description: 'OpenAI-compatible speech-to-text powering the Chat page microphone and voice messages on the messaging gateways (Telegram voice notes, Slack audio clips). Nothing to configure here: add models tagged role=stt on the Models page and voice mode uses them automatically, failing over on rate limits and errors. This section is an optional override — a manual base URL + model (Groq: https://api.groq.com/openai/v1; OpenAI: https://api.openai.com/v1) used only when no role=stt model exists or the whole pool fails. Applies immediately, no restart needed.' },
-  tts: { title: 'Voice Replies', description: 'Text-to-speech that speaks agent replies on the Chat page — after a voice message, the answer is read back in this voice. Nothing to configure here: add models tagged role=tts on the Models page (a voice is optional — the provider\'s default female voice is used) and voice mode uses them automatically, failing over on rate limits and errors. Ladder: browser voice (this device, if selected above) → role=tts pool → this section (optional override) → local Piper automatically (free, offline, first installed voice — see deploy/setup-piper.sh) → the browser\'s built-in speech synthesis. Turn on tts.prefer_local to move local Piper ahead of the hosted voices (Piper → pool → tts.*), so paid voices only cover Piper failures. Applies immediately, no restart needed.' },
+  tts: { title: 'Voice Replies', description: 'Text-to-speech that speaks agent replies on the Chat page — after a voice message, the answer is read back in this voice. Ladder: the optional on-device engine on the machine you are browsing from (see tools/local-tts/install.sh — detected automatically) → local Piper on the server (free, offline) → models tagged role=tts on the Models page → this section (optional override) → the browser\'s built-in speech synthesis. Voice replies fall through whenever a rung is unavailable or fails. Applies immediately, no restart needed.' },
   watcher: { title: 'Smart Notifications', description: 'Auto-polling watchers (Gmail, Outlook, Calendar, Facebook), quiet hours, and where notifications are delivered.' },
   websearch: { title: 'Web Search', description: 'Search provider behavior and retrieval policy.' },
   workflow: { title: 'Workflows', description: 'Run concurrency and queueing, version snapshots, resume/approval links, and webhook deduplication.' },
@@ -224,17 +235,6 @@ function selectSection(id) {
   settingsSearch.value = ''
 }
 
-// ── Browser voice (per-device, localStorage — see ttsBrowser.js) ────────────
-// Selecting a voice warms the engine right away, so the first spoken reply
-// doesn't pay the one-time voice-download + init cost.
-const browserVoices = ref([])
-const browserVoiceSel = ref(browserVoiceId())
-
-function onBrowserVoiceChange() {
-  setBrowserVoice(browserVoiceSel.value)
-  if (browserVoiceSel.value) synthBlob('Hello.')
-}
-
 // ── stt.model / tts.model dropdowns ─────────────────────────────────────────
 // Audio models available at the CURRENT base_url draft of that group (saved or
 // not), fetched from /audio/models: server-side daily prefetch cache first,
@@ -330,6 +330,124 @@ const ttsModelOptions = computed(() => [
 const sttPoolCount = computed(() => poolOptions('stt').length)
 const ttsPoolCount = computed(() => poolOptions('tts').length)
 
+// ── Server Piper voices (shared by every device) ───────────────────────────
+// The list is a directory scan on the agent, so it is always current. The
+// picker writes tts.piper.voice; blank keeps the tts.model/first-installed
+// fallback that piper_fallback_config already implements.
+const piperVoices = ref([])
+const piperInstalling = ref(false)
+const piperInstallId = ref('')
+
+const piperVoiceOptions = computed(() =>
+  piperVoices.value.map((v) => ({ value: v.id, name: v.label || v.id }))
+)
+
+async function loadPiperVoices() {
+  const r = await post('/audio/models', { kind: 'tts', base_url: 'piper' }).catch(() => null)
+  piperVoices.value = r && Array.isArray(r.models) ? r.models : []
+}
+
+async function installPiperVoice() {
+  const id = piperInstallId.value.trim()
+  if (!id || piperInstalling.value) return
+  piperInstalling.value = true
+  const r = await post('/audio/piper/install', { voice: id }).catch((e) => ({ error: e.message }))
+  piperInstalling.value = false
+  if (r && r.ok) {
+    piperVoices.value = Array.isArray(r.voices) ? r.voices : []
+    piperInstallId.value = ''
+    toast(`Installed Piper voice ${id}`, true)
+  } else {
+    toast(r?.error || 'Piper voice install failed', false)
+  }
+}
+
+// ── On-device engine (per-device, localStorage — see ttsLocal.js) ──────────
+// Not a server setting: every browser uses the service on its own machine.
+// Leaving the URL alone keeps the default 127.0.0.1:8765, so an installed
+// engine is picked up with nothing to configure.
+const localCfg = ref(localTtsConfig())
+const localEnabled = ref(localTtsEnabled())
+const localVoices = ref([])
+const localBusy = ref(false)
+const localInstallId = ref('')
+const localOnline = ref(false)
+const localError = ref('')
+const localPermission = ref('unknown')
+
+const localVoiceOptions = computed(() =>
+  localVoices.value.map((v) => ({ value: v.id, name: v.label || v.id }))
+)
+
+const localSpeakers = computed(() => {
+  const voice = localVoices.value.find((v) => v.id === (localCfg.value.voice || 'default'))
+  return Array.isArray(voice?.speakers) ? voice.speakers : []
+})
+
+function applyLocal() {
+  setLocalTtsUrl(String(localCfg.value.url || '').trim())
+  setLocalTtsVoice(localCfg.value.voice || '')
+  setLocalTtsSid(localCfg.value.sid === '' ? null : localCfg.value.sid)
+  setLocalTtsSpeed(localCfg.value.speed === '' ? null : localCfg.value.speed)
+}
+
+function onLocalEnabledChange() {
+  setLocalTtsEnabled(localEnabled.value)
+  // The checkbox click is a user activation, so Chrome can show its Local
+  // Network Access prompt now instead of silently denying a reply-time probe.
+  if (localEnabled.value) enableLocal()
+}
+
+// Picking another voice changes the speaker list, so reset the speaker to the
+// engine's default instead of sending a sid the new voice may not have.
+function onLocalVoiceChange() {
+  localCfg.value.sid = 0
+  applyLocal()
+}
+
+async function loadLocalVoices() {
+  localBusy.value = true
+  const r = await listLocalVoices()
+  localBusy.value = false
+  if (r.error) {
+    localVoices.value = []
+    localOnline.value = false
+    localError.value = r.error
+    return
+  }
+  localOnline.value = true
+  localError.value = ''
+  localVoices.value = Array.isArray(r.voices) ? r.voices : []
+  if (!localCfg.value.voice && r.current) localCfg.value.voice = r.current
+}
+
+// Must be called from a click: Chrome only shows the Local Network Access
+// prompt while the user is interacting with the page.
+async function enableLocal() {
+  await loadLocalVoices()
+  localPermission.value = await localNetworkPermission()
+}
+
+async function installDeviceVoice() {
+  const id = localInstallId.value.trim()
+  if (!id || localBusy.value) return
+  localBusy.value = true
+  const r = await installLocalVoice(id)
+  localBusy.value = false
+  if (r && !r.error) {
+    localInstallId.value = ''
+    toast(`Installed on-device voice ${id}`, true)
+    await loadLocalVoices()
+    localCfg.value.voice = id
+    onLocalVoiceChange()
+  } else {
+    localOnline.value = false
+    localError.value = r?.error || 'On-device voice install failed'
+    localPermission.value = await localNetworkPermission()
+    toast(localError.value, false)
+  }
+}
+
 function isSecret(s) {
   // Only string values can be secrets — int knobs like max_total_tokens or
   // resume_token_default_ttl_secs must not be masked just for containing "token".
@@ -345,7 +463,14 @@ function isPrompt(key) {
 
 onMounted(load)
 onMounted(async () => {
-  browserVoices.value = await listBrowserVoices()
+  loadPiperVoices()
+  localPermission.value = await localNetworkPermission()
+  // Do not probe on mount while Chrome still has to prompt (or has blocked)
+  // local network access: a gesture-free fetch spends the permission and the
+  // panel then looks like the engine is missing. 'unknown' has no such gate.
+  if (localPermission.value === 'granted' || localPermission.value === 'unknown') {
+    loadLocalVoices()
+  }
 })
 </script>
 
@@ -480,6 +605,36 @@ onMounted(async () => {
                   </div>
 
                   <div
+                    v-else-if="s.key === 'tts.piper.voice'"
+                    class="set-stt-model"
+                  >
+                    <SearchableSelect
+                      v-model="s.draft"
+                      :options="piperVoiceOptions"
+                      :allow-custom-value="true"
+                      placeholder="First installed voice"
+                    />
+                    <div class="set-inline">
+                      <input
+                        v-model="piperInstallId"
+                        class="set-input"
+                        placeholder="install: en_US-amy-medium"
+                        @keydown.enter="installPiperVoice"
+                      >
+                      <button
+                        class="btn btn-ghost"
+                        :disabled="piperInstalling || !piperInstallId.trim()"
+                        @click="installPiperVoice"
+                      >
+                        {{ piperInstalling ? 'Installing…' : 'Install' }}
+                      </button>
+                    </div>
+                    <span class="set-stt-note">
+                      {{ piperVoices.length }} installed · blank = tts.model, then the first voice · downloads from the sherpa-onnx catalogue
+                    </span>
+                  </div>
+
+                  <div
                     v-else-if="s.key === 'tts.model'"
                     class="set-stt-model"
                   >
@@ -504,7 +659,7 @@ onMounted(async () => {
                     <span
                       v-else
                       class="set-stt-note"
-                    >add role=tts models on the Models page, or set tts.base_url to list models — local Piper is the automatic last resort</span>
+                    >add role=tts models on the Models page, or set tts.base_url to list models — local Piper fills in when they fail</span>
                   </div>
 
                   <textarea
@@ -553,34 +708,128 @@ onMounted(async () => {
               </div>
             </div>
 
-            <!-- Per-device browser voice (localStorage, not a server setting):
-                 synthesis runs in THIS browser, offloading the server. -->
             <div
-              v-if="cat.key === 'tts'"
+              v-if="cat.key === 'tts' && !searchActive"
               class="list-row set-row"
             >
-              <div class="set-row-grid">
+              <div class="set-row-grid stacked">
                 <div class="set-copy">
-                  <span class="set-key">browser voice (this device)</span>
-                  <p class="row-desc">Synthesize replies in this browser instead of on the server. First use downloads the voice (25–80 MB) and caches it in the browser; switching voices downloads on demand. Unavailable or failing, everything falls back to the server ladder above.</p>
+                  <span class="set-key">on-device voice (this computer)</span>
+                  <p class="row-desc">
+                    Optional local engine that speaks before the server, so replies stay free, offline and low-latency. Install it with tools/local-tts/install.sh; with the default URL it is detected automatically. Switch it off here to use only the server voices. Voice, speaker and speed are stored in this browser only — every device can differ. Unavailable or failing, replies use the server ladder above.
+                  </p>
                 </div>
                 <div class="set-control">
-                  <select
-                    v-model="browserVoiceSel"
-                    class="set-input"
-                    @change="onBrowserVoiceChange"
-                  >
-                    <option value="">Off — server TTS</option>
-                    <option
-                      v-for="v in browserVoices"
-                      :key="v.id"
-                      :value="v.id"
-                    >{{ v.label }}</option>
-                  </select>
-                  <span
-                    v-if="!browserVoices.length"
-                    class="set-stt-note"
-                  >no browser voices deployed — run deploy/build-browser-tts.sh</span>
+                  <div class="set-stt-model">
+                    <div class="set-inline">
+                      <button
+                        class="switch"
+                        type="button"
+                        role="switch"
+                        :aria-checked="localEnabled ? 'true' : 'false'"
+                        aria-label="Use the on-device voice engine"
+                        @click="localEnabled = !localEnabled; onLocalEnabledChange()"
+                      />
+                      <span class="set-stt-note">
+                        {{ localEnabled ? 'speaking through this device first' : 'off — the server voices above are used' }}
+                      </span>
+                    </div>
+                    <div class="set-inline">
+                      <input
+                        v-model="localCfg.url"
+                        class="set-input"
+                        placeholder="http://127.0.0.1:8765"
+                        @change="applyLocal"
+                      >
+                      <select
+                        v-model="localCfg.voice"
+                        class="set-input"
+                        @change="onLocalVoiceChange"
+                      >
+                        <option value="">
+                          Engine default
+                        </option>
+                        <option
+                          v-for="v in localVoiceOptions"
+                          :key="v.value"
+                          :value="v.value"
+                        >
+                          {{ v.name }}
+                        </option>
+                      </select>
+                    </div>
+                    <div class="set-inline">
+                      <select
+                        v-model.number="localCfg.sid"
+                        class="set-input"
+                        @change="applyLocal"
+                      >
+                        <option :value="null">
+                          Default speaker
+                        </option>
+                        <option
+                          v-for="sp in localSpeakers"
+                          :key="sp.id"
+                          :value="sp.id"
+                        >
+                          {{ sp.label }}
+                        </option>
+                      </select>
+                      <input
+                        v-model.number="localCfg.speed"
+                        type="number"
+                        min="0.5"
+                        max="2"
+                        step="0.05"
+                        class="set-input"
+                        placeholder="speed"
+                        @change="applyLocal"
+                      >
+                    </div>
+                    <div class="set-inline">
+                      <input
+                        v-model="localInstallId"
+                        class="set-input"
+                        placeholder="install: en_US-amy-medium"
+                        @keydown.enter="installDeviceVoice"
+                      >
+                      <button
+                        class="btn btn-ghost"
+                        :disabled="localBusy || !localInstallId.trim()"
+                        @click="installDeviceVoice"
+                      >
+                        {{ localBusy ? 'Working…' : 'Install' }}
+                      </button>
+                    </div>
+                    <div
+                      v-if="!localOnline && !localBusy"
+                      class="set-inline"
+                    >
+                      <button
+                        class="btn btn-ghost"
+                        @click="enableLocal"
+                      >
+                        {{ localPermission === 'prompt' ? 'Enable on-device engine' : 'Retry connection' }}
+                      </button>
+                    </div>
+                    <span class="set-stt-note">
+                      <template v-if="localBusy">
+                        checking engine…
+                      </template>
+                      <template v-else-if="localOnline">
+                        {{ localVoices.length }} voice{{ localVoices.length === 1 ? '' : 's' }} available on this device · downloads from the sherpa-onnx catalogue
+                      </template>
+                      <template v-else-if="localPermission === 'denied'">
+                        local network access is blocked for this site — allow it in the browser's site controls (address-bar icon), then Retry
+                      </template>
+                      <template v-else-if="localPermission === 'prompt'">
+                        click Enable to let this page reach the engine on 127.0.0.1
+                      </template>
+                      <template v-else>
+                        {{ localError || 'on-device engine not reachable' }}
+                      </template>
+                    </span>
+                  </div>
                 </div>
               </div>
             </div>
@@ -874,6 +1123,17 @@ onMounted(async () => {
   font-size: 0.62rem;
   color: var(--muted);
   text-align: right;
+}
+
+.set-inline {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.set-inline .set-input {
+  flex: 1;
+  min-width: 0;
 }
 
 /* ── Patterns editor: the panel IS the editor, no inner frame ─────────────── */

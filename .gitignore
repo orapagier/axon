@@ -1,6 +1,7 @@
 # ── Rust build artifacts ──
 target/
 **/target/
+target-docker/
 *.pdb
 
 # ── Node / frontend ──
@@ -8,10 +9,7 @@ node_modules/
 **/node_modules/
 axon-ui/dist/
 
-# ── Browser TTS voice bundles (built by deploy/build-browser-tts.sh, shipped
-#    to the server's static dir — ~45-80 MB per voice, never in git) ──
-axon-ui/public/sherpa-tts/
-crates/axon-agent/static/sherpa-tts/
+# ── Local TTS model cache (tools/local-tts/install.sh; ~100-300 MB) ──
 out/
 
 # ── Built UI copied into the agent ──

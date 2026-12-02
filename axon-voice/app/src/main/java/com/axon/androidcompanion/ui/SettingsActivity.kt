@@ -15,11 +15,12 @@ import android.provider.Settings
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.View
 import android.widget.Button
 import android.widget.EditText
+import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.SeekBar
-import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -77,6 +78,8 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var voiceStatus: TextView
     private lateinit var voiceContainer: LinearLayout
     private lateinit var wakePhraseStatus: TextView
+    private lateinit var deviceControlHeader: TextView
+    private lateinit var deviceControlBody: LinearLayout
     private val voiceRows = mutableListOf<Row>()
     private var voiceLoading = false
 
@@ -87,7 +90,14 @@ class SettingsActivity : AppCompatActivity() {
     // ── Device control views ─────────────────────────────────────────────────
     private val handler       = Handler(Looper.getMainLooper())
     private val statusUpdater = object : Runnable {
-        override fun run() { refreshDeviceStatus(); handler.postDelayed(this, 2000) }
+        override fun run() {
+            // The device-control panel is collapsed by default; polling status
+            // for a hidden section is needless work. Refresh when it opens.
+            if (::deviceControlBody.isInitialized &&
+                deviceControlBody.visibility == View.VISIBLE
+            ) refreshDeviceStatus()
+            handler.postDelayed(this, 2000)
+        }
     }
 
     private lateinit var tvStatus       : TextView
@@ -112,6 +122,11 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var swPushLocation : SwitchMaterial
     private lateinit var swPushBattery  : SwitchMaterial
 
+    /** True while [loadDeviceControlConfig] is pushing stored values into the
+     *  switches — their listeners would otherwise re-save every value and pop
+     *  the auto-answer dialog on every visit. */
+    private var loadingDeviceConfig = false
+
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { refreshDeviceStatus() }
@@ -128,25 +143,28 @@ class SettingsActivity : AppCompatActivity() {
         voiceStatus = findViewById(R.id.voiceStatus)
         voiceContainer = findViewById(R.id.voiceContainer)
 
+        findViewById<ImageButton>(R.id.backBtn).setOnClickListener { finish() }
+
         buildFollowupTuner()
         buildBargeTuner()
         wakePhraseStatus = findViewById(R.id.wakePhraseStatus)
         findViewById<Button>(R.id.wakeRetrainBtn).setOnClickListener {
             startActivity(Intent(this, EnrollWakeWordActivity::class.java))
         }
-        // These three tuning sections persist on change already; the Save
-        // buttons are just a confirmation tap, matching the stt/tts pattern.
-        findViewById<Button>(R.id.followupSaveBtn).setOnClickListener { toastMsg(getString(R.string.saved)) }
-        findViewById<Button>(R.id.bargeSaveBtn).setOnClickListener { toastMsg(getString(R.string.saved)) }
-        findViewById<Button>(R.id.wakeSaveBtn).setOnClickListener { toastMsg(getString(R.string.saved)) }
 
         bindDeviceControlViews()
         loadDeviceControlConfig()
-        requestMissingPermissions()
-        promptBatteryOptimization()
-        promptAllFilesAccess()
-        promptWriteSettings()
-        promptOverlayPerm()
+
+        deviceControlHeader = findViewById(R.id.deviceControlHeader)
+        deviceControlBody = findViewById(R.id.deviceControlBody)
+        deviceControlHeader.setOnClickListener {
+            val show = deviceControlBody.visibility != View.VISIBLE
+            deviceControlBody.visibility = if (show) View.VISIBLE else View.GONE
+            deviceControlHeader.setText(
+                if (show) R.string.device_control_collapse else R.string.device_control_expand
+            )
+            if (show) refreshDeviceStatus()
+        }
 
         serverUrl.setText(prefs.baseUrl)
         masterKey.setText(prefs.masterKey)
@@ -159,18 +177,33 @@ class SettingsActivity : AppCompatActivity() {
         findViewById<Button>(R.id.saveBtn).setOnClickListener {
             persist()
             toastMsg(getString(R.string.saved))
+            if (voiceRows.isEmpty()) loadVoiceSettings()
         }
 
         findViewById<Button>(R.id.testBtn).setOnClickListener {
             persist()
-            testResult.text = "Testing…"
+            testResult.text = getString(R.string.test_testing)
             thread {
-                val ok = client.health()
+                val code = client.health()
                 runOnUiThread {
-                    testResult.text = if (ok) "✓ Connected" else "✗ Could not reach the server"
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    val message: String
+                    val ok: Boolean
+                    when (code) {
+                        200 -> { message = getString(R.string.test_connected); ok = true }
+                        401, 403 -> { message = getString(R.string.test_key_rejected); ok = false }
+                        404 -> { message = getString(R.string.test_not_axon); ok = false }
+                        null -> { message = getString(R.string.test_unreachable); ok = false }
+                        else -> {
+                            message = getString(R.string.test_http_error, code)
+                            ok = false
+                        }
+                    }
+                    testResult.text = message
+                    testResult.setTextColor(getColor(if (ok) R.color.status_running else R.color.error))
                     // A fresh URL/key that just proved good — (re)load the
                     // voice rows it serves.
-                    if (ok && voiceRows.isEmpty()) loadVoiceSettings()
+                    if (ok) loadVoiceSettings()
                 }
             }
         }
@@ -305,7 +338,7 @@ class SettingsActivity : AppCompatActivity() {
         val value = setting.optString("value")
 
         voiceContainer.addView(TextView(this).apply {
-            text = key
+            text = labelFor(key)
             setTextColor(ContextCompat.getColor(context, R.color.text))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setPadding(0, dp(14), 0, 0)
@@ -321,7 +354,9 @@ class SettingsActivity : AppCompatActivity() {
             }
             setTextColor(ContextCompat.getColor(context, R.color.text))
             setHintTextColor(ContextCompat.getColor(context, R.color.text_dim))
-            importantForAutofill = android.view.View.IMPORTANT_FOR_AUTOFILL_NO
+            setBackgroundResource(R.drawable.field)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
         }
         val editParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
 
@@ -351,10 +386,23 @@ class SettingsActivity : AppCompatActivity() {
                 text = description
                 setTextColor(ContextCompat.getColor(context, R.color.text_dim))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                maxLines = 3
+                ellipsize = android.text.TextUtils.TruncateAt.END
             })
         }
 
         voiceRows.add(Row(key, category, value, edit))
+    }
+
+    /** `tts.base_url` → "Base URL" — the raw dotted key is what the API calls
+     *  it, not what a person reads. */
+    private fun labelFor(key: String): String = when (val field = key.substringAfter('.')) {
+        "base_url" -> "Base URL"
+        "model" -> "Model"
+        "voice" -> "Voice"
+        "api_key" -> "API key"
+        "language" -> "Language"
+        else -> field.replace('_', ' ').replaceFirstChar { it.uppercase() }
     }
 
     private fun sectionHeader(title: String): TextView = TextView(this).apply {
@@ -418,8 +466,7 @@ class SettingsActivity : AppCompatActivity() {
     // until distant/quiet voices no longer trip it but you do.
     private fun buildBargeTuner() {
         val c = findViewById<LinearLayout>(R.id.bargeTuneContainer)
-        @Suppress("UseSwitchCompatOrMaterialCode")
-        c.addView(Switch(this).apply {
+        c.addView(SwitchMaterial(this).apply {
             text = getString(R.string.barge_toggle)
             setTextColor(ContextCompat.getColor(context, R.color.text))
             isChecked = prefs.bargeInEnabled
@@ -557,16 +604,17 @@ class SettingsActivity : AppCompatActivity() {
         }
 
         swAutoAnswer.setOnCheckedChangeListener { _, checked ->
+            if (loadingDeviceConfig) return@setOnCheckedChangeListener
             AppConfig.setAutoAnswer(this, checked)
             if (checked && !isAccessibilityServiceEnabled()) {
                 showAccessibilityDialog()
             }
         }
 
-        swPushSms.setOnCheckedChangeListener      { _, v -> AppConfig.setPushSms(this, v) }
-        swPushCalls.setOnCheckedChangeListener    { _, v -> AppConfig.setPushCalls(this, v) }
-        swPushLocation.setOnCheckedChangeListener { _, v -> AppConfig.setPushLocation(this, v) }
-        swPushBattery.setOnCheckedChangeListener  { _, v -> AppConfig.setPushBattery(this, v) }
+        swPushSms.setOnCheckedChangeListener      { _, v -> if (!loadingDeviceConfig) AppConfig.setPushSms(this, v) }
+        swPushCalls.setOnCheckedChangeListener    { _, v -> if (!loadingDeviceConfig) AppConfig.setPushCalls(this, v) }
+        swPushLocation.setOnCheckedChangeListener { _, v -> if (!loadingDeviceConfig) AppConfig.setPushLocation(this, v) }
+        swPushBattery.setOnCheckedChangeListener  { _, v -> if (!loadingDeviceConfig) AppConfig.setPushBattery(this, v) }
     }
 
     /** Last ~200 lines of cloudflared.log, with a copy button so the whole
@@ -588,12 +636,14 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     private fun loadDeviceControlConfig() {
+        loadingDeviceConfig = true
         etWebhook.setText(AppConfig.getWebhookUrl(this))
         swAutoAnswer.isChecked   = AppConfig.isAutoAnswerEnabled(this)
         swPushSms.isChecked      = AppConfig.isPushSmsEnabled(this)
         swPushCalls.isChecked    = AppConfig.isPushCallsEnabled(this)
         swPushLocation.isChecked = AppConfig.isPushLocationEnabled(this)
         swPushBattery.isChecked  = AppConfig.isPushBatteryEnabled(this)
+        loadingDeviceConfig = false
     }
 
     private fun refreshDeviceStatus() {
@@ -720,22 +770,6 @@ class SettingsActivity : AppCompatActivity() {
 
     // ── Battery optimization ──────────────────────────────────────────────────
 
-    private fun promptBatteryOptimization() {
-        val pm = getSystemService(POWER_SERVICE) as PowerManager
-        if (pm.isIgnoringBatteryOptimizations(packageName)) return
-        AlertDialog.Builder(this)
-            .setTitle("Allow Background Running")
-            .setMessage(
-                "To keep the API server alive when the screen is off, " +
-                "disable battery optimization for AndroidCompanion.\n\n" +
-                "Tap 'Open Settings' → find AndroidCompanion → select 'Don't optimize'.\n\n" +
-                "Without this, your phone's OS may kill the server."
-            )
-            .setPositiveButton("Open Settings") { _, _ -> openBatteryOptimizationSettings() }
-            .setNegativeButton("Later", null)
-            .show()
-    }
-
     private fun openBatteryOptimizationSettings() {
         startActivity(Intent(
             Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
@@ -756,21 +790,6 @@ class SettingsActivity : AppCompatActivity() {
 
     // ── All Files Access (MANAGE_EXTERNAL_STORAGE) ───────────────────────────
 
-    private fun promptAllFilesAccess() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
-        if (Environment.isExternalStorageManager()) return
-        AlertDialog.Builder(this)
-            .setTitle("Grant All Files Access")
-            .setMessage(
-                "AndroidCompanion needs 'All Files Access' to read output from Termux shell commands.\n\n" +
-                "Without it, shell.run() will always return a permission error on Android 11+.\n\n" +
-                "Tap 'Open Settings' → find AndroidCompanion → enable 'Allow access to manage all files'."
-            )
-            .setPositiveButton("Open Settings") { _, _ -> openAllFilesAccessSettings() }
-            .setNegativeButton("Later", null)
-            .show()
-    }
-
     private fun openAllFilesAccessSettings() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             startActivity(Intent(
@@ -782,20 +801,6 @@ class SettingsActivity : AppCompatActivity() {
 
     // ── Draw Over Other Apps (SYSTEM_ALERT_WINDOW) ──────────────────────
 
-    private fun promptOverlayPerm() {
-        if (Settings.canDrawOverlays(this)) return
-        AlertDialog.Builder(this)
-            .setTitle("Grant Draw Over Other Apps")
-            .setMessage(
-                "AndroidCompanion needs 'Draw over other apps' so it can launch URLs and apps\n"
-                + "from the background (Android 10+ restriction).\n\n"
-                + "Tap 'Open Settings' → find AndroidCompanion → enable 'Allow display over other apps'."
-            )
-            .setPositiveButton("Open Settings") { _, _ -> openOverlayPermSettings() }
-            .setNegativeButton("Later", null)
-            .show()
-    }
-
     private fun openOverlayPermSettings() {
         startActivity(Intent(
             Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
@@ -804,19 +809,6 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     // ── Modify System Settings (WRITE_SETTINGS) ────────────────────────────
-
-    private fun promptWriteSettings() {
-        if (Settings.System.canWrite(this)) return
-        AlertDialog.Builder(this)
-            .setTitle("Grant Modify System Settings")
-            .setMessage(
-                "AndroidCompanion needs 'Modify System Settings' to control screen brightness.\n\n" +
-                "Tap 'Open Settings' → find AndroidCompanion → enable 'Allow modifying system settings'."
-            )
-            .setPositiveButton("Open Settings") { _, _ -> openWriteSettingsSettings() }
-            .setNegativeButton("Later", null)
-            .show()
-    }
 
     private fun openWriteSettingsSettings() {
         startActivity(Intent(

@@ -51,4 +51,33 @@
         <item name="android:layout_marginBottom">4dp</item>
         <item name="android:background">@color/accent_dim</item>
     </style>
+
+    <!-- Small uppercase heading at the top of a settings card. -->
+    <style name="SettingsSectionLabel">
+        <item name="android:textColor">@color/accent</item>
+        <item name="android:textSize">12sp</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:textAllCaps">true</item>
+        <item name="android:letterSpacing">0.12</item>
+    </style>
+
+    <!-- Label above one input inside a card. -->
+    <style name="SettingsFieldLabel">
+        <item name="android:textColor">@color/text_dim</item>
+        <item name="android:textSize">12sp</item>
+    </style>
+
+    <!-- Rounded input used by every settings text field. -->
+    <style name="SettingsInput" parent="Widget.AppCompat.EditText">
+        <item name="android:background">@drawable/field</item>
+        <item name="android:backgroundTint">@null</item>
+        <item name="android:minHeight">44dp</item>
+        <item name="android:paddingLeft">12dp</item>
+        <item name="android:paddingRight">12dp</item>
+        <item name="android:paddingTop">10dp</item>
+        <item name="android:paddingBottom">10dp</item>
+        <item name="android:textColor">@color/text</item>
+        <item name="android:textColorHint">@color/text_dim</item>
+        <item name="android:textSize">14sp</item>
+    </style>
 </resources>

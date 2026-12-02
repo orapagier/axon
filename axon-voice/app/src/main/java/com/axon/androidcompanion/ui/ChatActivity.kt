@@ -178,6 +178,7 @@ class ChatActivity : AppCompatActivity(), ChatSocket.Listener {
         player = TtsPlayer(this)
 
         connLabel = findViewById(R.id.connLabel)
+        connLabel.setText(R.string.status_connecting)
         deviceControlToggle = findViewById(R.id.deviceControlToggle)
         wakeBtn = findViewById(R.id.wakeBtn)
         input = findViewById(R.id.chatInput)
@@ -582,6 +583,21 @@ class ChatActivity : AppCompatActivity(), ChatSocket.Listener {
             if (state == State.WAITING) {
                 // The run may still finish server-side; its result lands in the
                 // dashboard thread. Unblock the composer rather than hanging.
+                stopSpeaking()
+                state = State.IDLE
+                streamIdx = -1
+                ChatHistory.save(this, prefs.chatSessionId, adapter.snapshot())
+            }
+        }
+    }
+
+    /** Wrong/stale master key: the socket will not retry, so say why instead of
+     *  showing "offline" forever. Opening Settings is one tap away. */
+    override fun onWsAuthFailed() {
+        main.post {
+            connLabel.setText(R.string.status_auth_failed)
+            toastMsg(getString(R.string.status_auth_failed))
+            if (state == State.WAITING) {
                 stopSpeaking()
                 state = State.IDLE
                 streamIdx = -1

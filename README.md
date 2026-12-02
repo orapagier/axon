@@ -2,7 +2,7 @@
 
 > A highly autonomous, multi-platform AI agent written entirely in **async Rust** (`tokio`) with a **Vue 3** dashboard. It answers and acts across your messaging channels, runs real tools, routes LLM requests across many providers with automatic fallback, and remembers context via SQLite + Qdrant.
 
-**Version 0.4.0** · Rust edition 2021 · GNU AGPL v3.0
+**Version 1.2.0** · Rust edition 2021 · GNU AGPL v3.0
 
 [![Rust](https://img.shields.io/badge/rust-stable-orange.svg)](https://www.rust-lang.org/)
 [![License: AGPL v3](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](./LICENSE)
@@ -49,6 +49,7 @@ This document is the complete guide: architecture, prerequisites, installing or 
 - **Real tools.** Shell, SSH, HTTP, web search, image generation/processing, parallel workers, cron jobs, watchers, and workflows.
 - **Self-correcting.** A validation pipeline (claim guard, refusal nudge, blank/raw-syntax guards, and an optional secondary-LLM quality check) catches hallucinations and tool misuse before anything is sent publicly.
 - **Live dashboard.** Mobile-friendly Vue 3 UI for chat, models, tools, services, memory, files, tasks, watchers, and the visual workflow canvas — all changeable live without a restart. Installable as a phone app (PWA).
+- **Spoken replies.** A three-tier voice ladder: an optional on-device engine on the machine you browse from, a free server-side Piper voice, and a sticky cloud `role = "tts"` pool — each tier switchable, with the browser's built-in voice as the last fallback.
 - **Secure by design.** Bearer master-key auth with brute-force throttling, fail-closed AES-256-GCM encryption of all secrets at rest, path-traversal protection, and HMAC-verified webhooks. The shell tool deliberately runs as the Axon process user — **run Axon unprivileged**; see [Security](#-security).
 
 ---
@@ -76,6 +77,8 @@ This document is the complete guide: architecture, prerequisites, installing or 
 
 The agent is the only process users talk to. It owns the dashboard, webhooks, the reasoning loop, **and** the integration tools themselves (Gmail, Calendar, Drive, OneDrive, Outlook, Facebook pages, Instagram, CRM, etc.), which run in-process — the integrations are compiled directly into the agent (no second process, no SSE hop, no extra port). Axon can still connect to **external** MCP servers you add from the dashboard's Services/MCP page (those continue to use SSE). **Qdrant** is the only external dependency, used for long-term semantic memory.
 
+Spoken replies can add one optional process **per browsing device**: `axon-local-tts` on `127.0.0.1:8765`. It is installed by the user (not by the server) and the dashboard falls back to the server ladder when it is absent. The server itself can also run the same binary as its Piper worker (`--stdio`); see [Spoken replies](#spoken-replies--the-speech-ladder).
+
 ---
 
 ## 📦 Repository Layout
@@ -87,10 +90,14 @@ The agent is the only process users talk to. It owns the dashboard, webhooks, th
 | `crates/axon-core/` | Shared types, OAuth token store, credentials handling used by the integration crates. |
 | `crates/axon-google/` · `axon-microsoft/` · `axon-facebook/` · `axon-instagram/` · `axon-business/` · `axon-crm/` | **Integration tool crates** compiled **directly into `axon-agent`** as path dependencies (Google, Microsoft, Facebook, Instagram, CRM, and business/utility tools). |
 | `crates/axon-image/` | Image-processing/generation library (`image_processor`) used by the agent's `image_tool`. |
+| `crates/axon-local-tts/` | Optional on-device TTS service (Piper/Kokoro via sherpa-onnx); the same binary is the server's Piper worker in `--stdio` mode. |
 | `axon-ui/` | **Web dashboard** (Vue 3 + Vite + Vue Flow). Built to static files and served by `axon-agent`. |
+| `axon-voice/` | Voice-first Android client (chat, push-to-talk, "Hey Axon" wake word). |
+| `tools/local-tts/` | Install script and notes for the per-device on-device voice engine. |
+| `deploy/` | Caddy TLS template, `setup-piper.sh`, systemd units, and standalone TTS build. |
 | `qdrant/` | Deployment scripts for the Qdrant vector DB (systemd units, backup/health/trim timers, collection setup). |
 | `scripts/` | Release packaging (`package-release.sh`/`.ps1`) and end-user install scripts (`install.sh`/`install.ps1`). |
-| `deployaxongcp.sh`, `deploycham*.sh`, `deployfrontend.sh` | Production build + deploy scripts (build release binaries, bundle, ship to the server). |
+| `deployaxongcp.sh`, `deploy.sh.example` | Production build + deploy scripts (build release binaries, bundle, ship to the server). `deploy.sh.example` is the generic template; `deployaxongcp.sh` targets GCP. |
 | `run.bat` | One-click local Windows build-and-run (builds UI, copies static, runs the agent). |
 | `crates/axon-agent/config/models.toml` | **Model catalog** — the source of truth for which LLMs Axon can use. |
 | `crates/axon-agent/memory/schema.sql` | SQLite schema applied on startup. |
@@ -101,7 +108,7 @@ The various `.zip`/`.tar.gz` files you may see after building are release/deploy
 
 ## ✅ Prerequisites
 
-- **Rust toolchain** 1.70+ (a current stable toolchain; `cargo`).
+- **Rust toolchain** 1.88+ (a current stable toolchain; `cargo`).
 - **Node.js 18+** and npm (only needed to build the dashboard UI).
 - **SQLite3** — bundled via the Rust crate; no separate install required for the agent.
 - **Qdrant** — a running instance for long-term memory. Optional for a first run (the agent starts fine without it; semantic recall is simply disabled), but required for the full memory feature. See [`qdrant/README.md`](./qdrant/README.md) and `qdrant/install.sh`.
@@ -173,6 +180,8 @@ Then open **http://localhost:3000**.
 
 > The agent serves the UI from `crates/axon-agent/static/`. If you change UI code, rebuild the UI and re-copy `dist/` into `static/` — this is exactly what `run.bat` automates.
 
+> **Optional: on-device voice.** Spoken replies work out of the box with the server's Piper voice or a cloud `role = "tts"` model. For the fastest, free, offline voice, install the small local engine on each machine you browse from: `bash tools/local-tts/install.sh` (see [`tools/local-tts/README.md`](./tools/local-tts/README.md)). The dashboard detects it automatically; no server change is needed.
+
 The Google/Microsoft/Facebook/Instagram/CRM tools are built into the agent and start automatically — **no second process to run.** OAuth happens from the dashboard's **Services** page; the callback returns to the agent itself (`/auth/:service/callback`).
 
 > For OAuth redirects and Instagram media URLs to resolve correctly, set `AXON_PUBLIC_BASE_URL` (or `AXON_CALLBACK_HOST`) to the agent's public base URL — or set `instagram.public_base_url` on the Settings page. `credentials.json` (your OAuth app client IDs/secrets) must sit in the agent's working directory or its local data directory.
@@ -195,6 +204,7 @@ Loaded automatically from (in order) `$AXON_ENV_FILE`, the working-directory `.e
 |----------|---------|---------|
 | `AXON_PORT` | `3000` | Dashboard / API / webhook listen port. |
 | `AXON_DB_PATH` | `memory/axon.db` | SQLite database path. |
+| `AXON_DATA_DIR` | *(platform data dir)* | Data root for staged files, credentials, and server Piper voices (`<data>/piper/models`). |
 | `AXON_MASTER_KEY` | *(unset)* | **Dashboard auth + secret-encryption key.** Boot refuses to start without it unless `AXON_DEV=1`. See [Security](#-security). |
 | `AXON_MASTER_KEY_OLD` | *(unset)* | Previous master key — set for **one boot** to rotate all stored secrets onto a new `AXON_MASTER_KEY`, then remove it. See [Security](#-security). |
 | `AXON_DEV` | *(unset)* | Set to `1` to allow boot with no/weak `AXON_MASTER_KEY` (falls back to a public, insecure key). Local development only. |
@@ -206,6 +216,7 @@ Loaded automatically from (in order) `$AXON_ENV_FILE`, the working-directory `.e
 | `DISCORD_TOKEN` | *(unset)* | Discord bot token (or `messaging.discord_token`). |
 | `SLACK_BOT_TOKEN` | *(unset)* | Slack bot token (or `messaging.slack_token`). |
 | `AXON_EXPR_ENV` | *(unset)* | Comma-separated allowlist of process env vars exposed to workflow expressions (`$env`). See [Scheduler, Watchers & Workflows](#-scheduler-watchers--workflows). |
+| `AXON_TTS_WORKER` | *(next to the agent binary)* | Path to the `axon-local-tts` worker used by server Piper (overridden by `tts.piper.worker`). |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | *(unset)* | If set, enables OpenTelemetry tracing export. |
 | `RUST_LOG` | `axon=info` | Standard `tracing` log filter. |
 | `AXON_LOG_FORMAT` | *(unset)* | Set to `json` for structured JSON log lines (one object per line — easy to ship to a log aggregator). Unset stays human-readable, for local `cargo run`. |
@@ -246,44 +257,74 @@ enabled     = true                    # optional (defaults to true)
 
 **`model_id` fallback chains:** a comma-separated `model_id` (e.g. `"gpt-oss-120b,gpt-oss-20b"`) lets one entry try several upstream model IDs in order before the record is considered failed.
 
-#### Spoken replies (`role = "tts"`)
+#### Spoken replies — the speech ladder
 
-Tag a model `tts` and it joins a speech pool that rotates the same way the chat
-pools do — when one key is rate-limited or out of quota, the next takes over
-instead of the reply dropping to the browser's built-in voice. Add one row per
-API key; several keys for the same engine are spread across calls rather than
-hammering the first one.
+The Chat page speaks each sentence as soon as it is complete (the first sentence
+starts while the rest is still streaming) and tries these rungs in order:
 
-Provider **`elevenlabs`** is speech-only and needs a **Voice** as well as a
-model: on ElevenLabs `model_id` picks the engine (`eleven_multilingual_v2`,
-`eleven_flash_v2_5`) while the voice is an opaque id that goes in the request
-path, so both are separate fields on the Models page, each with its own
-dropdown. A blank Voice falls back to the `tts.voice` setting. Any
-OpenAI-compatible speech host (Groq, OpenAI) works in the pool too.
+1. **On-device engine (this computer).** Optional native service in
+   `tools/local-tts/`, listening only on `127.0.0.1:8765`. Free, offline, and the
+   fastest option because synthesis runs on the browsing machine. It is
+   *per-device*: the dashboard never installs it, so run
+   `bash tools/local-tts/install.sh` once on every laptop/desktop you browse
+   from (see [`tools/local-tts/README.md`](./tools/local-tts/README.md)). The
+   default is Piper `en_US-amy-medium`; Kokoro is available with
+   `AXON_LOCAL_TTS_VOICE`. Settings → Voice Replies has a per-device on/off
+   switch (on by default) and the voice, speaker, and speed pickers.
+2. **Server Piper.** `tts.piper.enabled` (`true` by default) makes the server
+   speak with an installed voice first — free, offline, and no cloud key. Install
+   voices with `deploy/setup-piper.sh` or from Settings → Voice Replies. The
+   agent spawns the bundled `axon-local-tts` worker on demand and unloads it after
+   `tts.piper.idle_secs` (`600`); `tts.piper.worker` / `AXON_TTS_WORKER` override
+   the binary path. Switch it off to skip this rung; explicit
+   `tts.base_url = "piper"` also honours the switch.
+3. **Cloud `role = "tts"` pool.** Models tagged `tts` on the Models page. The
+   pool rotates to the next key when one is rate-limited or out of quota, so a
+   hosted provider is always available as the fallback.
+4. **`tts.*` settings.** The legacy single-provider configuration, used when no
+   `tts`-role model exists or the pool is exhausted.
+5. **Browser speech synthesis.** Last resort when the server has no usable TTS
+   at all.
 
-Three behaviors are specific to speech and worth knowing:
+Tag a model `tts` and it joins the speech pool. Provider **`elevenlabs`** is
+speech-only and needs a **Voice** as well as a model: `model_id` picks the
+engine (`eleven_multilingual_v2`, `eleven_flash_v2_5`) while the voice is an
+opaque id that goes in the request path, so both are separate fields on the
+Models page, each with its own dropdown. A blank Voice falls back to the
+`tts.voice` setting. Any OpenAI-compatible speech host (Groq, OpenAI) works in
+the pool too.
+
+A few behaviors are specific to speech and worth knowing:
 
 - **The pool is sticky, not round-robin.** A reply is synthesized one sentence
   per request, so rotating every request would change the speaker mid-answer.
-  It stays on one model until that model fails.
+  It stays on one model for 90 seconds or until that model fails.
 - **Retries are capped at 3.** Synthesis is billed per character of input and a
   failover re-sends the whole sentence.
-- **The `tts.*` settings become the fallback**, used when no `tts`-role model
-  exists and when the pool is exhausted. Piper stays there permanently (a local
-  binary has no API key), which makes it a free offline last resort behind a
-  paid pool.
+- **A failure falls through, never blocks.** If the on-device engine is missing,
+  switched off, or slow (4 s cap), that sentence goes to the server ladder; if
+  the server fails, the browser voice speaks it. No configuration is required
+  for the fallbacks to work.
+- **Local and server Piper audio is peak-normalized** to roughly −0.3 dBFS
+  (capped at 8× gain), so it is as loud as possible without clipping. Cloud
+  audio is passed through untouched.
 
 ### Runtime settings (dashboard / DB)
 
 Most behavior is tunable live via the **Settings** page (stored in the `settings` table). Notable keys and their defaults:
 
-- `agent.max_iterations` (`20`), `agent.max_parallel_tools` (`5`), `agent.tool_timeout_secs` (`30`)
+- `agent.max_iterations` (`20`), `agent.max_parallel_tools` (`3`), `agent.tool_timeout_secs` (`30`)
+- `agent.max_repeated_tool_calls` (`3`) — stop retrying identical consecutive tool calls; `0` disables.
 - `agent.run_timeout_secs` (`300`) — total wall-clock budget for one run; the model-failover chain is bounded only by this.
-- `agent.quality_check` (`true`), `agent.allow_tool_writing` (`true`), `agent.temp_tool_max_retries` (`2`)
+- `agent.quality_check` (`true`), `agent.quality_check_mode` (`mutating` — `all` / `mutating` / `off`), `agent.allow_tool_writing` (`true`), `agent.temp_tool_max_retries` (`2`)
+- `agent.utc_offset_hours` (`8`) — fixed operator timezone used for schedule parsing and the agent's time context.
 - `agent.system_prompt` — the master system prompt (editable live). Ends with a `SPIRITUAL & BIBLICAL QUESTIONS` worldview section; `normalize.sql` re-appends it on boot if deleted, so edit its wording in place instead.
 - `router.error_threshold` (`2`, consecutive errors before a model is parked until midnight), `router.model_call_timeout_secs` (`30`, flat per-attempt timeout; overridable per model).
-- `memory.short_term_max_msgs` (`50`), `memory.long_term_top_k` (`5`).
-- `websearch.enabled`, `websearch.max_results`.
+- `memory.short_term_max_msgs` (`50`), `memory.dashboard_context_window` (`20`), `memory.long_term_top_k` (`5`), `memory.min_similarity_pct` (`25`), `memory.dedup_similarity_pct` (`95`).
+- `stt.base_url`, `stt.model`, `stt.api_key`, `stt.language` — voice input (blank `base_url` disables the mic everywhere).
+- `tts.piper.enabled` (`true`) — the server-side offline voice rung. `tts.piper.voice` picks the installed voice; `tts.piper.idle_secs` (`600`) keeps the worker warm; `tts.piper.length_scale`, `noise_scale`, `noise_w`, `sentence_silence` tune delivery; `tts.piper.worker` overrides the worker binary path.
+- `tts.base_url`, `tts.model`, `tts.voice`, `tts.api_key` — the cloud fallback when no `role = "tts"` model is configured; blank `base_url` means no server TTS.
+- `websearch.enabled` (`false`), `websearch.max_results` (`5`).
 - `watcher.user_name`, `watcher.user_title`, `watcher.quiet_hours_*`.
 - `scheduler.nudge_prompt` — template for scheduled reminders.
 - `instagram.*` — public base URL, bind address, and media-poll timeouts for IG publishing.
@@ -436,8 +477,8 @@ Examples:
   - REST clients send `Authorization: Bearer <AXON_MASTER_KEY>`.
   - The browser WebSocket cannot set headers on an upgrade, so it offers the key as the `Sec-WebSocket-Protocol: axon-ws.<AXON_MASTER_KEY>` subprotocol; the server constant-time-validates it and echoes it back on the 101. Downloads and chat images fetch through `Authorization` as blob URLs — the key never appears in a URL.
   - **If `AXON_MASTER_KEY` is unset, boot refuses to start** rather than protecting secrets with a public development key — set a strong key, or set `AXON_DEV=1` to explicitly opt into the insecure default for local development only.
-- **Secret encryption:** API keys, SSH credentials, and MCP keys are encrypted with **AES-256-GCM** before being written to SQLite. The key is derived from `AXON_MASTER_KEY` with **scrypt** under a fresh random **per-credential salt** (stored in the value as `v3:<salt>:<ciphertext>`), so no two secrets share a key.
-  - **Seamless upgrade:** values written under the older schemes (`v2:` SHA-256 KDF, or the untagged truncate/pad v1) are still read correctly and are re-encrypted to v3 in place on the next boot. A tagged value that fails to decrypt (wrong/changed master key) resolves to *empty* — the credential must be re-entered — instead of leaking the raw ciphertext.
+- **Secret encryption:** API keys, SSH credentials, and MCP keys are encrypted with **AES-256-GCM** before being written to SQLite. The current `v4` scheme derives one key-encryption key from `AXON_MASTER_KEY` with **scrypt** (fixed app salt) once per process and protects each value with a fresh 96-bit nonce, stored as `v4:<nonce||ciphertext>`. Older `v3` values (per-value scrypt salt) and `v2` values are still read and are migrated to `v4` on boot or during a deliberate key rotation.
+  - **Seamless upgrade:** values written under the older schemes (`v3:` per-value scrypt salt, `v2:` SHA-256 KDF, or the untagged truncate/pad v1) are still read correctly and are re-encrypted to `v4` in place on the next boot. A tagged value that fails to decrypt (wrong/changed master key) resolves to *empty* — the credential must be re-entered — instead of leaking the raw ciphertext.
   - **Key rotation:** changing `AXON_MASTER_KEY` normally leaves previously stored secrets unreadable. To rotate deliberately, set `AXON_MASTER_KEY_OLD` to the previous key for **one boot** alongside the new `AXON_MASTER_KEY` — every stored secret is re-encrypted under the new key on that boot — then remove `AXON_MASTER_KEY_OLD`.
 - **Credential test:** the Services page has a **Test** button per stored credential (`POST /api/credentials/:id/test`) that makes a cheap, service-specific call and reports validity without ever returning the secret. Services without a known probe report "present but not testable".
 - **File downloads** are restricted to the staging directory (`data/files`) via canonical-path validation, preventing path traversal.
@@ -480,6 +521,21 @@ All `/api/*` and `/ws` routes require the master key (see [Security](#-security)
 | `POST` | `/api/tools/reload` |
 | `PUT` | `/api/tools/:name` |
 | `GET`/`POST` | `/api/mcp` · `DELETE /api/mcp/:name` · `GET /api/mcp/tools` |
+
+### Voice & audio
+
+| Method | Route | Purpose |
+|--------|-------|---------|
+| `POST` | `/api/audio/transcribe` | Multipart WAV/webm → transcribed text (voice input). |
+| `POST` | `/api/audio/speech` | `{text}` → audio stream from the server speech ladder. |
+| `POST` | `/api/audio/models` | List STT/TTS models at a base URL for the settings dropdowns. |
+| `POST` | `/api/audio/piper/install` | Install a server-side Piper voice by catalogue id. |
+| `GET`/`POST` | `/api/wakeword/model` · `/api/wakeword/build` | Fetch / build a personal wake-word model. |
+
+The optional on-device engine is **not** an agent route: it listens on
+`http://127.0.0.1:8765` on the browsing machine and exposes `/health`,
+`/voices`, `/voices/install`, and `/speak` (see
+[`tools/local-tts/README.md`](./tools/local-tts/README.md)).
 
 ### Settings, services & credentials
 
@@ -531,7 +587,7 @@ All `/api/*` and `/ws` routes require the master key (see [Security](#-security)
 
 A Vue 3 + Vite SPA built into static files and served by the agent. Pages include:
 
-- **Chat** — talk to the agent live, watch the reasoning stream.
+- **Chat** — talk to the agent live, watch the reasoning stream, speak with the mic (STT), and hear replies (TTS).
 - **Models** — manage the model catalog (add/edit/prioritize/enable/reset) live.
 - **Tools** — inspect and toggle built-in and MCP tools.
 - **Services** — OAuth connect/disconnect for Google/Microsoft/Facebook, MCP servers, credentials, SSH servers, web-search accounts.
@@ -540,7 +596,7 @@ A Vue 3 + Vite SPA built into static files and served by the agent. Pages includ
 - **Tasks** — scheduled jobs (cron / natural language).
 - **Watchers** — source pollers with quiet hours.
 - **Workflows** — visual DAG canvas (Vue Flow) with run history.
-- **Settings** — every runtime knob, including the live system prompt.
+- **Settings** — every runtime knob, including the live system prompt, voice input/replies, and the per-device on-device voice engine.
 - **Docs** — in-app documentation.
 
 To rebuild the dashboard after UI changes:
@@ -566,7 +622,7 @@ bash deployaxongcp.sh --skip-build   # deploy the existing tar.gz
 bash deployaxongcp.sh --skip-deploy  # build + bundle only
 ```
 
-Variants: `deploycham.sh` / `deploychamgcp.sh` / `deploycham-wipe.sh` / `deployaxon-wipe.sh` / `deployfrontend.sh` (frontend-only).
+`deploy.sh.example` is the generic template (copy it and fill in your host details); `deployaxongcp.sh` is the GCP build. For dashboard-only changes, rebuild the UI and copy `dist/` into `crates/axon-agent/static/` (or run the deploy script with `--skip-build` after copying).
 
 > **Update `TARGET_SERVER`/`GCP_INSTANCE`/`REMOTE_DIR` and SSH details at the top of each script** to your own host before using them. All integration services run in-process with the agent.
 
@@ -575,7 +631,7 @@ On the server:
 - Run the agent under a process supervisor (**systemd**).
 - Install Qdrant via `qdrant/install.sh` (also sets up backup/health/trim timers and the systemd unit).
 - Set a strong `AXON_MASTER_KEY` and keep it stable (it encrypts stored secrets — see [Security](#-security) for rotating it deliberately).
-- **`axon.db`/`crm.db` back up automatically** — a daily in-process sweep (`backup.enabled`/`backup.retention_days` in Settings → Backups) writes timestamped, `VACUUM INTO`-compacted snapshots to the Files page directory and prunes ones past the retention window. Like Qdrant's `axon-backup.sh`, these are **local, on-instance backups only** — they live on the same disk as the data they protect, so they don't protect against disk/instance loss. Copying them off-instance (rsync, object storage, …) is the operator's responsibility.
+- **`axon.db`/`crm.db` back up automatically** — a daily in-process sweep (`backup.enabled`/`backup.keep_count` in Settings → Backups) writes timestamped, `VACUUM INTO`-compacted snapshots to the Files page directory and keeps only the newest few per database. Like Qdrant's `axon-backup.sh`, these are **local, on-instance backups only** — they live on the same disk as the data they protect, so they don't protect against disk/instance loss. Copying them off-instance (rsync, object storage, …) is the operator's responsibility.
 - **TLS is required for any internet-facing deployment** — axon-agent itself only ever binds plain HTTP (`0.0.0.0:$AXON_PORT`, default 3000). Set `AXON_DOMAIN` (or `CHAM_DOMAIN`) in `.deploy.env` before deploying and the deploy script installs [Caddy](https://caddyserver.com/) as a reverse proxy in front of it, with automatic Let's Encrypt provisioning/renewal — no certbot cron job to maintain. DNS for the domain must already point at the instance first. See `deploy/Caddyfile.example` for the template, or point your own reverse proxy/load balancer at `localhost:$AXON_PORT` if you're not using the bundled Caddy setup. Deploying without a domain set is HTTP-only and should only be used for local/internal testing.
 
 ---
@@ -657,12 +713,12 @@ Tag the version and upload the artifacts **plus the two install scripts** so the
 With the GitHub CLI:
 
 ```bash
-gh release create v0.4.0 \
+gh release create v1.2.0 \
   axon-linux-x86_64.tar.gz \
   axon-windows-x86_64.zip \
   scripts/install.sh \
   scripts/install.ps1 \
-  --title "Axon v0.4.0" \
+  --title "Axon v1.2.0" \
   --notes "See README for setup. Linux: install.sh · Windows: install.ps1"
 ```
 
@@ -682,6 +738,9 @@ gh release create v0.4.0 \
 | Decryption warnings / garbled stored keys | `AXON_MASTER_KEY` changed (or was unset) after secrets were saved. Either re-enter the affected secrets, or rotate deliberately with `AXON_MASTER_KEY_OLD` (see [Security](#-security)). |
 | Long-term memory recall does nothing | Qdrant not running or `VOYAGE_API_KEY` unset. The agent runs fine without it, but semantic recall is disabled. |
 | `npm run build` fails with `'vite' is not recognized` | UI dev dependencies aren't installed. Run `npm install` in `axon-ui/` first. |
+| Spoken replies ignore the on-device engine | The service isn't installed/running on this machine, the per-device switch is off, or the browser blocked loopback access. Run `bash tools/local-tts/install.sh`, then Settings → Voice Replies → **Retry connection** and allow **Local network access** if prompted. |
+| First spoken sentence is slow | The server Piper worker is cold-starting. Raise `tts.piper.idle_secs` (default `600`), or install the on-device engine for near-instant first audio. |
+| Spoken replies are silent | Check `tts.piper.enabled` / installed voices, then the `role = "tts"` pool and `tts.*` settings. The browser voice is the last fallback — if it is also unavailable, voice replies are effectively off. |
 | Stuck `running` runs after a crash | Cleaned up automatically on the next startup (marked `failed`). |
 
 Logs: set `RUST_LOG=axon=debug` for verbose tracing. Facebook auto-reply has an extra debug log at `/tmp/autoreply_debug.log` on the server.
@@ -701,6 +760,8 @@ Axon is an **independent implementation** in Rust. Some workflow concepts and th
 ## 📚 Further Reading
 
 - **[`crates/axon-agent/README.md`](./crates/axon-agent/README.md)** — crate-level notes for the core agent.
+- **[`tools/local-tts/README.md`](./tools/local-tts/README.md)** — install and troubleshoot the optional on-device voice engine.
+- **[`axon-voice/README.md`](./axon-voice/README.md)** — the Android voice client.
 - **[`qdrant/README.md`](./qdrant/README.md)** — Qdrant setup, backups, and health timers.
 - **[`AGENTS.md`](./AGENTS.md)** — guidance for AI agents working in this repo (including the `graphify` knowledge-graph tooling).
 

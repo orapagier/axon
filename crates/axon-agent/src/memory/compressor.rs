@@ -51,7 +51,7 @@ pub async fn compress_and_store(
     // (feature disabled or cap reached) we skip the LLM call entirely.
     use std::sync::atomic::Ordering;
     if budget
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |x| {
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |x| {
             if x > 0 {
                 Some(x - 1)
             } else {

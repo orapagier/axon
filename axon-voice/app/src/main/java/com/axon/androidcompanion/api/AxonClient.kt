@@ -34,10 +34,13 @@ class AxonClient(private val prefs: Prefs) {
             .url(prefs.baseUrl + path)
             .header("Authorization", "Bearer " + prefs.masterKey)
 
-    fun health(): Boolean = try {
-        http.newCall(request("/api/health").build()).execute().use { it.isSuccessful }
+    /** HTTP status of GET /api/health, or null when the server was not reached
+     *  at all. 200 = good; 401/403 = the master key is wrong; 404 = something
+     *  answered but it isn't Axon. */
+    fun health(): Int? = try {
+        http.newCall(request("/api/health").build()).execute().use { it.code }
     } catch (_: Exception) {
-        false
+        null
     }
 
     /** WAV clip in, transcript out. Throws with a readable message on failure. */

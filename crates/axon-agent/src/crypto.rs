@@ -5,9 +5,17 @@
 //! `AXON_MASTER_KEY`.
 //!
 //! ## Schemes
-//! * **v3 (current):** key = scrypt(`AXON_MASTER_KEY`, salt) under a fresh
+//! * **v4 (current):** key = scrypt(`AXON_MASTER_KEY`, fixed app salt),
+//!   derived **once per process** and shared by every value; per-value
+//!   protection comes from AES-GCM's fresh 96-bit nonce. Stored as
+//!   `v4:<nonce||ciphertext b64>`. This is what makes loading the whole
+//!   credentials table (every model save/toggle) fast — the pre-v4 KDF ran
+//!   scrypt per row.
+//! * **v3:** key = scrypt(`AXON_MASTER_KEY`, salt) under a fresh
 //!   random 16-byte salt **per stored value**, so no two credentials ever share
-//!   a key. Stored as `v3:<salt_b64>:<nonce||ciphertext b64>`.
+//!   a key. Stored as `v3:<salt_b64>:<nonce||ciphertext b64>`. Still *read*
+//!   (and produced until this upgrade); migrated to v4 by the boot re-encryption
+//!   passes and during rotation.
 //! * **v2:** key = SHA-256(`AXON_MASTER_KEY`) → always 32 bytes for any
 //!   input length. Stored tagged `v2:`. Still *readable*; upgraded to v3 on
 //!   boot ([`reencrypt_v2_secrets`]) and during rotation.
@@ -34,13 +42,40 @@ use aes_gcm::{
     Aes256Gcm, Nonce,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
+use once_cell::sync::Lazy;
 use sha2::{Digest, Sha256};
 use std::env;
 
-/// Marks a value encrypted under the current (v3, salted scrypt KDF) scheme.
+/// Marks a value encrypted under the current (v4, process-wide KEK) scheme.
+const V4_PREFIX: &str = "v4:";
+
+/// Marks a value encrypted under the (v3, salted scrypt KDF) scheme. Still
+/// read — every blob written before v4 — but no longer written.
 const V3_PREFIX: &str = "v3:";
 
-/// Salt length in bytes for the v3 per-value KDF.
+/// Fixed application salt for the v4 key-encryption key. Unlike v3's per-value
+/// salt, the KDF here runs ONCE per process (see [`V4_KEK`]); per-value
+/// protection comes from AES-GCM's fresh 96-bit nonce instead. The master
+/// secret is a high-entropy env var, not a human password, so a fixed salt
+/// costs nothing meaningful — and it turns N-row decrypt sweeps (every model
+/// save/toggle reloads the whole table) from N scrypt runs (~0.5–1s per row on
+/// a small VPS — the "saving a model takes a minute" report) into N
+/// microseconds AES-GCM calls.
+const V4_KEK_SALT: &[u8] = b"axon-credential-kek-v4-2026";
+
+/// The v4 key-encryption key: scrypt(master secret, fixed salt), derived once
+/// per process on first use. `None` only on implausible KDF failure.
+static V4_KEK: Lazy<Option<aes_gcm::Key<Aes256Gcm>>> = Lazy::new(|| {
+    let key = v3_key_from(&master_secret(), V4_KEK_SALT);
+    if key.is_none() {
+        tracing::error!("KEK derivation failed; stored credentials cannot be encrypted");
+    }
+    key
+});
+
+/// Salt length in bytes for the v3 per-value KDF. No longer written (v4 uses
+/// the process-wide KEK); still referenced by the test-only v3 fabricator.
+#[cfg_attr(not(test), allow(dead_code))]
 const V3_SALT_BYTES: usize = 16;
 
 /// Marks a value encrypted under the v2 (KDF-derived) scheme. Untagged
@@ -249,21 +284,18 @@ fn split_v3(rest: &str) -> Option<(Vec<u8>, &str)> {
     Some((salt, blob))
 }
 
-/// Encrypt a secret for storage. Empty in → empty out. Output is `v3:`-tagged
-/// with a fresh random per-value salt.
+/// Encrypt a secret for storage. Empty in → empty out. Output is `v4:`-tagged,
+/// encrypted under the process-wide KEK with a fresh nonce.
 pub fn encrypt_key(plain: &str) -> String {
     if plain.is_empty() {
         return String::new();
     }
-    let mut salt = [0u8; V3_SALT_BYTES];
-    use aes_gcm::aead::rand_core::RngCore;
-    OsRng.fill_bytes(&mut salt);
-    let Some(key) = v3_key_from(&master_secret(), &salt) else {
+    let Some(key) = &*V4_KEK else {
         tracing::error!("Encryption failed (KDF); refusing to store the secret as plaintext");
         return String::new();
     };
-    match aes_encrypt(plain, &key) {
-        Some(blob) => format!("{V3_PREFIX}{}:{blob}", STANDARD.encode(salt)),
+    match aes_encrypt(plain, key) {
+        Some(blob) => format!("{V4_PREFIX}{blob}"),
         None => {
             // Encryption effectively never fails; fail closed (never persist
             // plaintext masquerading as an encrypted value).
@@ -295,6 +327,23 @@ fn v3_encrypt_under(secret: &str, plain: &str) -> Option<String> {
 pub fn decrypt_key(encoded: &str) -> String {
     if encoded.is_empty() {
         return String::new();
+    }
+
+    if let Some(blob) = encoded.strip_prefix(V4_PREFIX) {
+        let Some(key) = &*V4_KEK else {
+            tracing::error!("KEK unavailable; v4 credential cannot be decrypted");
+            return String::new();
+        };
+        return match aes_decrypt(blob, key) {
+            Some(plain) => plain,
+            None => {
+                tracing::warn!(
+                    "Credential decryption failed: AXON_MASTER_KEY differs from the key used to \
+                     encrypt this secret. The credential must be re-entered."
+                );
+                String::new()
+            }
+        };
     }
 
     if let Some(rest) = encoded.strip_prefix(V3_PREFIX) {
@@ -409,7 +458,28 @@ pub fn rekey_secrets(conn: &rusqlite::Connection, old_secret: &str) -> RekeyOutc
         };
 
         for (rowid, value) in rows {
-            let plain = if let Some(rest) = value.strip_prefix(V3_PREFIX) {
+            let plain = if let Some(blob) = value.strip_prefix(V4_PREFIX) {
+                // v4: process-wide KEK, current then old.
+                let old_v4 = v3_key_from(old_secret, V4_KEK_SALT);
+                if let Some(k) = &*V4_KEK {
+                    if aes_decrypt(blob, k).is_some() {
+                        out.already_current += 1;
+                        continue;
+                    }
+                }
+                match old_v4.and_then(|k| aes_decrypt(blob, &k)) {
+                    Some(p) => p,
+                    None => {
+                        out.undecryptable += 1;
+                        tracing::warn!(
+                            "Re-key: {table}.{col} rowid {rowid} decrypts under neither the \
+                             old nor the current AXON_MASTER_KEY — left untouched, it will \
+                             need to be re-entered."
+                        );
+                        continue;
+                    }
+                }
+            } else if let Some(rest) = value.strip_prefix(V3_PREFIX) {
                 // v3: per-value salted scrypt key, current then old.
                 let (salt, blob) = match split_v3(rest) {
                     Some(x) => x,
@@ -564,13 +634,72 @@ pub fn reencrypt_v2_secrets(conn: &rusqlite::Connection) -> usize {
                 rusqlite::params![reencrypted, rowid],
             ) {
                 Ok(_) => upgraded += 1,
-                Err(e) => tracing::warn!("v2→v3 upgrade {table}.{col} rowid {rowid} failed: {e}"),
+                Err(e) => tracing::warn!("v2→v4 upgrade {table}.{col} rowid {rowid} failed: {e}"),
             }
         }
     }
 
     if upgraded > 0 {
-        tracing::info!("Upgraded {upgraded} stored secret(s) from v2 to the v3 (salted) scheme");
+        tracing::info!("Upgraded {upgraded} stored secret(s) from v2 to the v4 (KEK) scheme");
+    }
+    upgraded
+}
+
+/// One-shot boot upgrade: rewrite every `v3:` blob (per-value salted scrypt —
+/// the scheme every credential used before v4) to the v4 KEK scheme, so the
+/// per-row scrypt cost is paid exactly once instead of on every table load.
+/// Idempotent: after this pass no `v3:` rows remain, so later boots no-op. The
+/// decrypt side of the upgrade is necessarily scrypt-per-row — this is the one
+/// boot that pays the historical cost.
+pub fn reencrypt_v3_secrets(conn: &rusqlite::Connection) -> usize {
+    let current_secret = master_secret();
+    let mut upgraded = 0usize;
+
+    for (table, col) in ENCRYPTED_COLUMNS {
+        // Table may not exist on partially-migrated DBs; skip quietly.
+        let rows: Vec<(i64, String)> = match conn.prepare(&format!(
+            "SELECT rowid, {col} FROM {table} WHERE {col} LIKE '{V3_PREFIX}%'"
+        )) {
+            Ok(mut stmt) => stmt
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                .and_then(|it| it.collect::<Result<Vec<_>, _>>())
+                .unwrap_or_default(),
+            Err(_) => continue,
+        };
+
+        for (rowid, value) in rows {
+            let Some(rest) = value.strip_prefix(V3_PREFIX) else {
+                continue;
+            };
+            let Some((salt, blob)) = split_v3(rest) else {
+                continue;
+            };
+            let Some(plain) =
+                v3_key_from(&current_secret, &salt).and_then(|k| aes_decrypt(blob, &k))
+            else {
+                // Wrong master key or malformed — leave for the read path's
+                // "needs re-entry" warning rather than destroying anything.
+                continue;
+            };
+            let reencrypted = encrypt_key(&plain);
+            if reencrypted.is_empty() {
+                continue;
+            }
+            match conn.execute(
+                &format!("UPDATE {table} SET {col} = ?1 WHERE rowid = ?2"),
+                rusqlite::params![reencrypted, rowid],
+            ) {
+                Ok(_) => upgraded += 1,
+                Err(e) => tracing::warn!("v3→v4 upgrade {table}.{col} rowid {rowid} failed: {e}"),
+            }
+        }
+    }
+
+    if upgraded > 0 {
+        tracing::info!(
+            "Upgraded {upgraded} stored secret(s) from v3 to the v4 (KEK) scheme — \
+             model saves and table loads are now free of the per-row KDF"
+        );
     }
     upgraded
 }
@@ -589,7 +718,8 @@ pub fn reencrypt_legacy_secrets(conn: &rusqlite::Connection) -> usize {
         let rows: Vec<(i64, String)> = match conn.prepare(&format!(
             "SELECT rowid, {col} FROM {table} \
              WHERE {col} IS NOT NULL AND {col} != '' \
-               AND {col} NOT LIKE '{V2_PREFIX}%' AND {col} NOT LIKE '{V3_PREFIX}%'"
+               AND {col} NOT LIKE '{V2_PREFIX}%' AND {col} NOT LIKE '{V3_PREFIX}%' \
+               AND {col} NOT LIKE '{V4_PREFIX}%'"
         )) {
             Ok(mut stmt) => stmt
                 .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
@@ -637,7 +767,8 @@ pub fn encrypt_credentials_at_rest(conn: &rusqlite::Connection) -> usize {
     let rows: Vec<(String, String)> = match conn.prepare(&format!(
         "SELECT id, data FROM credentials \
          WHERE data IS NOT NULL AND data != '' \
-           AND data NOT LIKE '{V2_PREFIX}%' AND data NOT LIKE '{V3_PREFIX}%'"
+           AND data NOT LIKE '{V2_PREFIX}%' AND data NOT LIKE '{V3_PREFIX}%' \
+           AND data NOT LIKE '{V4_PREFIX}%'"
     )) {
         Ok(mut stmt) => stmt
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
@@ -852,8 +983,30 @@ mod rekey_tests {
 
         assert_eq!(rekey_secrets(&conn, OLD).rekeyed, 1);
         let stored = get(&conn, "SELECT api_key FROM models");
-        assert!(stored.starts_with(V3_PREFIX), "upgraded to v3 as well");
+        assert!(stored.starts_with(V4_PREFIX), "upgraded to v4 as well");
         assert_eq!(decrypt_key(&stored), "old-legacy-value");
+    }
+
+    // A v4 value written under the OLD master key must rotate onto the current
+    // key like any other scheme — otherwise a rotation would silently strand
+    // every credential written since the v4 upgrade.
+    #[test]
+    fn v4_under_old_key_is_rotated() {
+        let _g = super::master_key_guard();
+        let conn = schema();
+        let old_kek = v3_key_from(OLD, V4_KEK_SALT).unwrap();
+        let v4_old = format!("{V4_PREFIX}{}", aes_encrypt("kek-value", &old_kek).unwrap());
+        conn.execute(
+            "INSERT INTO models (name, api_key) VALUES ('m', ?1)",
+            [v4_old],
+        )
+        .unwrap();
+
+        let out = rekey_secrets(&conn, OLD);
+        assert_eq!(out.rekeyed, 1);
+        let stored = get(&conn, "SELECT api_key FROM models");
+        assert!(stored.starts_with(V4_PREFIX), "stays v4");
+        assert_eq!(decrypt_key(&stored), "kek-value");
     }
 
     // credentials.data was historically plaintext JSON, never v1 ciphertext, so
@@ -906,7 +1059,7 @@ mod rekey_tests {
         let out = rekey_secrets(&conn, OLD);
         assert_eq!(out.rekeyed, 1);
         let stored = get(&conn, "SELECT api_key FROM models");
-        assert!(stored.starts_with(V3_PREFIX), "stays v3");
+        assert!(stored.starts_with(V4_PREFIX), "upgraded to v4");
         assert_eq!(decrypt_key(&stored), "salted-value");
     }
 
@@ -978,27 +1131,20 @@ mod tests {
     fn v3_round_trip() {
         let _g = super::master_key_guard();
         let enc = encrypt_key("super-secret-token");
-        assert!(enc.starts_with(V3_PREFIX), "new writes are v3-tagged");
+        assert!(enc.starts_with(V4_PREFIX), "new writes are v4-tagged");
         assert_eq!(decrypt_key(&enc), "super-secret-token");
     }
 
     #[test]
-    fn v3_uses_a_fresh_salt_per_value() {
+    fn v4_uses_a_fresh_nonce_per_value() {
         let _g = super::master_key_guard();
-        // Same plaintext twice must not produce the same ciphertext prefix —
-        // the per-value salt is the whole point of v3.
+        // Same plaintext twice must not produce the same ciphertext — the
+        // fresh 96-bit nonce is the whole point of per-value protection under
+        // a shared KEK.
         let a = encrypt_key("same-value");
         let b = encrypt_key("same-value");
         assert_ne!(a, b);
-        let salt_of = |v: &str| {
-            v.strip_prefix(V3_PREFIX)
-                .unwrap()
-                .split(':')
-                .next()
-                .unwrap()
-                .to_string()
-        };
-        assert_ne!(salt_of(&a), salt_of(&b));
+        assert_ne!(a.strip_prefix(V4_PREFIX), b.strip_prefix(V4_PREFIX));
         assert_eq!(decrypt_key(&a), "same-value");
         assert_eq!(decrypt_key(&b), "same-value");
     }
@@ -1088,7 +1234,7 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        assert!(a.starts_with(V3_PREFIX));
+        assert!(a.starts_with(V4_PREFIX));
         assert_eq!(decrypt_key(&a), "k1");
 
         let b: String = conn
@@ -1127,7 +1273,7 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        assert!(a.starts_with(V3_PREFIX));
+        assert!(a.starts_with(V4_PREFIX));
         assert_eq!(decrypt_key(&a), "legacy-key");
 
         // Plaintext row is untouched.
@@ -1166,7 +1312,7 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        assert!(p.starts_with(V3_PREFIX));
+        assert!(p.starts_with(V4_PREFIX));
         assert_eq!(decrypt_key(&p), plaintext_json);
 
         // Already-encrypted row is untouched; empty row is skipped.

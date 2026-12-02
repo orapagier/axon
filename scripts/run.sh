@@ -10,14 +10,7 @@
 #    --no-ui           skip the frontend entirely, just run the agent
 #    --release         build/run the agent in release mode
 #    --port N          override AXON_PORT for this run
-#    --no-oc           don't start the opencode bridge (see below)
 #    --help
-#
-#  Models: if the opencode CLI is installed, this script also starts the
-#  opencode bridge (crates/oc-bridge — a compiled Rust binary, no node) so Axon
-#  can use opencode's free models — see the opencode-big-pickle row in
-#  models.toml. If opencode isn't available it is skipped entirely; the agent
-#  still runs.
 #
 #  Note: this starts Telegram polling and can 409 against the live server's
 #  bot. Stop it when you're done.
@@ -35,13 +28,12 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 AGENT_DIR="$ROOT/crates/axon-agent"
 UI_DIR="$ROOT/axon-ui"
 
-SKIP_UI=0; RELEASE=0; PORT_OVERRIDE=""; SKIP_OC=0
+SKIP_UI=0; RELEASE=0; PORT_OVERRIDE=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-ui)   SKIP_UI=1 ;;
     --release) RELEASE=1 ;;
     --port)    PORT_OVERRIDE="${2:-}"; shift ;;
-    --no-oc)   SKIP_OC=1 ;;
     --help|-h) sed -n '2,/^# =\{20,\}$/p' "${BASH_SOURCE[0]}" | sed 's/^# \?//'; exit 0 ;;
     *)         err "unknown flag: $1 (try --help)" ;;
   esac
@@ -63,13 +55,6 @@ if pgrep -x axon >/dev/null 2>&1; then
   warn "an 'axon' process is already running — stopping it"
   pkill -x axon || true
   sleep 1
-fi
-
-# ── opencode bridge (free models; skipped when opencode isn't installed) ─────
-if [ "$SKIP_OC" = 0 ]; then
-  step "opencode bridge"
-  source "$ROOT/scripts/lib/oc-bridge.sh"
-  oc_ensure_bridge || warn "continuing without the opencode model"
 fi
 
 # ── Frontend ─────────────────────────────────────────────────────────────────

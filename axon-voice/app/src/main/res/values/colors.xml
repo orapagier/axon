@@ -2,6 +2,8 @@
 <resources>
     <color name="bg">#0E1513</color>
     <color name="surface">#16201D</color>
+    <color name="surface_alt">#1B2724</color>
+    <color name="outline">#2A3B36</color>
     <color name="text">#E6EFEB</color>
     <color name="text_dim">#98A6A1</color>
     <color name="accent">#7FD7C4</color>

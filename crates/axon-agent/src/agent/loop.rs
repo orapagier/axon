@@ -683,6 +683,13 @@ pub(crate) async fn run_inner(
         Err(e) => tracing::error!("run {run_id}: failed to get DB connection to insert run row: {e}"),
     }
 
+    // Attachments arrive already staged; record them as incoming so the Files
+    // page shows what the user sent, not just what the agent produced.
+    state
+        .files
+        .register_incoming(&ctx.attached_files, Some(ctx.platform.clone()))
+        .await;
+
     macro_rules! emit {
         ($e:expr) => {
             if let Some(ref t) = tx {

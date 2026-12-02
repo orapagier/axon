@@ -1,0 +1,17 @@
+# User service for the standalone axon-local-tts (voice embedded in the
+# binary — no model directory needed). Install with:
+#   cp target/release/axon-local-tts ~/.local/bin/
+#   cp deploy/axon-local-tts.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now axon-local-tts
+[Unit]
+Description=Axon local TTS (on-device speech for the dashboard)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/axon-local-tts --idle-unload 600 --port 8765
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

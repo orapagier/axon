@@ -242,6 +242,10 @@ pub fn build_router(state: AppState) -> Router {
             axum::routing::post(api::get_audio_models),
         )
         .route(
+            "/api/audio/piper/install",
+            axum::routing::post(api::install_piper_voice),
+        )
+        .route(
             "/api/wakeword/build",
             axum::routing::post(api::build_wakeword),
         )

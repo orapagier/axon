@@ -209,9 +209,79 @@ fn is_silence_artifact(text: &str) -> bool {
     normalized.is_empty() || SILENCE_ARTIFACTS.contains(&normalized.as_str())
 }
 
-/// POST one audio clip to `{base_url}/audio/transcriptions` and return the
-/// transcript. `filename`'s extension is how Whisper-style endpoints detect the
-/// container; `mime` is a bonus hint attached only when it parses as valid.
+/// True when voice input has *any* configuration: a `role = "stt"` router pool
+/// or the `stt.*` settings. Callers gate on this to keep their pre-voice
+/// behavior when nothing is set up at all.
+pub async fn configured(settings: &RuntimeSettings, router: &crate::router::SharedRouter) -> bool {
+    resolved_config(settings, router).await.is_some() || crate::router::has_stt_pool(router).await
+}
+
+/// Resolve the `stt.*` settings into a config. When `stt.model` names a
+/// `role = "stt"` pool model, that row's own connection details apply — the
+/// Settings dropdown lists pool names so a selection needs no base_url/key
+/// typing. Otherwise the literal `stt.base_url` / `stt.api_key` fields are
+/// used, exactly as before the pool existed. A named row whose key does not
+/// resolve (`${VAR}` still literal) is skipped — sending the placeholder as a
+/// credential just earns a provider 401.
+pub async fn resolved_config(
+    settings: &RuntimeSettings,
+    router: &crate::router::SharedRouter,
+) -> Option<SttConfig> {
+    let model = settings.resolve(&settings.get_str("stt.model", ""));
+    if let Some(m) =
+        crate::router::pool_model_by_name(router, crate::router::STT_ROLE, &model).await
+    {
+        let key = settings.resolve(&m.api_key);
+        let k = key.trim();
+        if !k.is_empty() && !(k.starts_with("${") && k.ends_with('}')) {
+            return Some(crate::router::stt_config_for(
+                &m,
+                m.model_id.split(',').next().unwrap_or("").trim(),
+                &key,
+                settings,
+            ));
+        }
+    }
+    config_from_settings(settings)
+}
+
+/// Transcribe through the router's `role = "stt"` pool (failover across
+/// keys/models, same health bookkeeping as chat), falling back to the `stt.*`
+/// settings when no pool model exists or the whole pool failed. The single
+/// entry point every voice-input surface calls.
+pub async fn transcribe_routed(
+    router: &crate::router::SharedRouter,
+    settings: &RuntimeSettings,
+    bytes: Vec<u8>,
+    filename: &str,
+    mime: &str,
+) -> anyhow::Result<String> {
+    match crate::router::transcribe_with_router(router, settings, bytes.clone(), filename, mime)
+        .await
+    {
+        Ok(Some(text)) => return Ok(text),
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(
+                "STT pool could not serve this clip, trying stt.* settings: {:#}",
+                e
+            )
+        }
+    }
+    let Some(cfg) = resolved_config(settings, router).await else {
+        anyhow::bail!(
+            "Speech-to-text is not configured — add a model with role \"stt\" on the Models page \
+             (e.g. Groq whisper-large-v3-turbo), or set stt.base_url and stt.model under \
+             Settings → Voice Input."
+        );
+    };
+    transcribe(&cfg, bytes, filename, mime).await
+}
+
+/// POST one audio clip and return the transcript. Two shapes behind one entry
+/// point: Whisper-style OpenAI-compatible hosts take a multipart upload to
+/// `/audio/transcriptions`, Deepgram takes raw bytes on its own `/listen` API
+/// with `Token` auth. The silence-artifact filter applies to both.
 pub async fn transcribe(
     cfg: &SttConfig,
     bytes: Vec<u8>,
@@ -228,6 +298,31 @@ pub async fn transcribe(
         );
     }
 
+    let text = if crate::providers::is_deepgram(&cfg.base_url) {
+        transcribe_deepgram(cfg, &bytes, mime).await?
+    } else {
+        transcribe_compat(cfg, bytes, filename, mime).await?
+    };
+
+    // Silence in, stock phrase out — drop it rather than hand every caller a
+    // sentence nobody spoke. Empty is already every caller's "no speech" path
+    // (dashboard toast, Telegram/Slack skip), so this needs no new signalling.
+    if is_silence_artifact(&text) {
+        tracing::debug!("STT dropped silence artifact: {:?}", text);
+        return Ok(String::new());
+    }
+    Ok(text)
+}
+
+/// The OpenAI-compatible path: multipart `POST {base_url}/audio/transcriptions`.
+/// `filename`'s extension is how Whisper-style endpoints detect the container;
+/// `mime` is a bonus hint attached only when it parses as valid.
+async fn transcribe_compat(
+    cfg: &SttConfig,
+    bytes: Vec<u8>,
+    filename: &str,
+    mime: &str,
+) -> anyhow::Result<String> {
     let mime_ok = mime.parse::<mime_guess::mime::Mime>().is_ok();
     let mut part = reqwest::multipart::Part::bytes(bytes).file_name(filename.to_string());
     if mime_ok {
@@ -262,29 +357,74 @@ pub async fn transcribe(
         let snippet: String = body.chars().take(300).collect();
         anyhow::bail!("transcription failed ({}): {}", status, snippet);
     }
-    let text = extract_transcript(&body).ok_or_else(|| {
+    extract_transcript(&body).ok_or_else(|| {
         anyhow::anyhow!(
             "unexpected transcription response shape: {}",
             body.chars().take(200).collect::<String>()
         )
-    })?;
+    })
+}
 
-    // Silence in, stock phrase out — drop it rather than hand every caller a
-    // sentence nobody spoke. Empty is already every caller's "no speech" path
-    // (dashboard toast, Telegram/Slack skip), so this needs no new signalling.
-    if is_silence_artifact(&text) {
-        tracing::debug!("STT dropped silence artifact: {:?}", text);
-        return Ok(String::new());
+/// Deepgram's native Listen API: raw audio bytes with the container as
+/// `Content-Type` (no multipart), model and language in the query string, and
+/// API keys under the `Token` scheme — not `Bearer`. `smart_format` adds the
+/// punctuation and formatting the OpenAI path gets by default.
+async fn transcribe_deepgram(cfg: &SttConfig, bytes: &[u8], mime: &str) -> anyhow::Result<String> {
+    // Strip codec parameters ("audio/webm;codecs=opus" → "audio/webm") —
+    // Deepgram wants the bare container type.
+    let container = mime.split(';').next().unwrap_or("").trim();
+    let container = if container.is_empty() {
+        "audio/webm"
+    } else {
+        container
+    };
+    let mut url = format!("{}/listen?smart_format=true", cfg.base_url);
+    if !cfg.model.is_empty() {
+        url.push_str(&format!("&model={}", cfg.model));
     }
-    Ok(text)
+    if !cfg.language.is_empty() {
+        url.push_str(&format!("&language={}", cfg.language));
+    }
+    let resp = HTTP_CLIENT
+        .post(&url)
+        .header("Authorization", format!("Token {}", cfg.api_key))
+        .header("Content-Type", container)
+        .body(bytes.to_vec())
+        .send()
+        .await
+        .with_context(|| format!("transcription request to {}", url))?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let snippet: String = body.chars().take(300).collect();
+        anyhow::bail!("transcription failed ({}): {}", status, snippet);
+    }
+    extract_deepgram_transcript(&body).ok_or_else(|| {
+        anyhow::anyhow!(
+            "unexpected Deepgram response shape: {}",
+            body.chars().take(200).collect::<String>()
+        )
+    })
+}
+
+/// The transcript Deepgram answers with:
+/// `results.channels[0].alternatives[0].transcript`.
+fn extract_deepgram_transcript(body: &str) -> Option<String> {
+    serde_json::from_str::<Value>(body)
+        .ok()?
+        .pointer("/results/channels/0/alternatives/0/transcript")?
+        .as_str()
+        .map(|s| s.trim().to_string())
 }
 
 /// True when a model id looks like a speech-to-text model. Heuristic over the
 /// naming conventions of the OpenAI-compatible hosts we know (whisper-*,
 /// *-transcribe, distil-whisper, voxtral, parakeet, canary, …); TTS ids are
 /// explicitly excluded so `playai-tts` and friends never land in an STT
-/// dropdown.
-fn looks_like_stt_model(id: &str) -> bool {
+/// dropdown. Also used by the router to keep an untagged whisper row out of
+/// the chat pools (chat providers like Groq host both, so there is no provider
+/// signal to go on).
+pub(crate) fn looks_like_stt_model(id: &str) -> bool {
     let id = id.to_ascii_lowercase();
     if id.contains("tts") || id.contains("text-to-speech") {
         return false;
@@ -354,6 +494,20 @@ mod tests {
         );
         assert_eq!(extract_transcript("not json"), None);
         assert_eq!(extract_transcript(r#"{"no_text":true}"#), None);
+    }
+
+    #[test]
+    fn deepgram_transcript_parses_from_the_results_tree() {
+        let body = r#"{"metadata":{"request_id":"x"},"results":{"channels":[
+            {"alternatives":[{"transcript":" hello, deepgram ","confidence":0.9},
+                             {"transcript":"wrong one"}]}
+        ]}}"#;
+        assert_eq!(
+            extract_deepgram_transcript(body).as_deref(),
+            Some("hello, deepgram")
+        );
+        assert_eq!(extract_deepgram_transcript("not json"), None);
+        assert_eq!(extract_deepgram_transcript(r#"{"results":{}}"#), None);
     }
 
     #[test]

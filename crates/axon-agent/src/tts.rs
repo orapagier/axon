@@ -12,9 +12,9 @@
 //!   2. **The `tts.*` settings** — the original single-endpoint path, still the
 //!      whole configuration when no `role = "tts"` model exists, and the
 //!      fallback when the pool is exhausted. Piper lives here permanently: it
-//!      is a local binary with no API key, so it has no place in a table of
-//!      keyed models — which makes it a good free last resort behind a paid
-//!      pool.
+//!      is a local offline engine with no API key, so it has no place in a
+//!      table of keyed models — which makes it a good free last resort behind
+//!      a paid pool.
 //!
 //! Engines, selected from the base URL (mirroring the `stt.*` voice-input
 //! group):
@@ -34,14 +34,41 @@
 //!     `/stream` variant. Its failure codes do not mean what they look like —
 //!     see [`elevenlabs_failure_kind`].
 //!   * Piper  — `tts.base_url = "piper"` selects a local, offline engine
-//!     instead of an HTTP host: `tts.model` names a voice (e.g.
-//!     `en_US-lessac-medium`) installed under [`piper_models_dir`], synthesis
-//!     runs as a subprocess of the `piper` binary at [`piper_bin_path`]. No
-//!     API key, no network round-trip, zero marginal cost.
+//!     instead of an HTTP host: `tts.model` names a voice directory (e.g.
+//!     `en_US-lessac-medium`) installed under [`piper_models_dir`]. Synthesis
+//!     runs in a **separate worker process** — the `axon-local-tts` binary in
+//!     `--stdio` mode (sherpa-onnx driving the same Piper VITS models) — kept
+//!     warm while a reply is being spoken and killed after
+//!     `tts.piper.idle_secs` of silence (default 600). No API key, no network
+//!     round-trip, zero marginal cost.
+//!
+//!     Why a process and not an in-process engine: sherpa-onnx used to be
+//!     linked straight into the agent, and dropping the engine after the idle
+//!     window did **not** give its memory back — glibc keeps the freed pages
+//!     in per-thread malloc arenas (the blocking pool hands synthesis to a
+//!     different thread each time), so RSS sat ~250 MB above baseline after
+//!     the first reply and crept up with every conversation. Process exit is
+//!     the only reliable way to return onnxruntime's memory to the OS, so idle
+//!     RSS is back to the old piper binary's baseline, while sentences after
+//!     the first still skip the model load (~0.3 s each vs ~0.85 s for the
+//!     old one-process-per-sentence binary). (The rhasspy `piper` binary
+//!     itself can't be used: that 2023 release rejects the IR-9 voice models
+//!     currently published, and its phonemizer rejects the multi-codepoint
+//!     diphthong entries in current voice configs.)
+//!
+//!     Voice layout: each voice is a subdirectory of [`piper_models_dir`]
+//!     extracted from a sherpa-onnx `tts-models` release tarball — one
+//!     `*.onnx` plus `tokens.txt` and `espeak-ng-data/`. `tts.piper.*`
+//!     overrides: `noise_scale` / `noise_w` are engine-build knobs (changing
+//!     them restarts the worker once), while `length_scale` applies per request
+//!     (as its inverse, `speed`). `tts.piper.worker` points at the worker
+//!     binary when it is not installed next to the agent or on PATH. The old
+//!     `sentence_silence` setting has no equivalent in the engine and is no
+//!     longer read.
 //!
 //! Also owns the TTS model listing that feeds the Settings page `tts.model`
 //! dropdown: `GET {base_url}/models` filtered down to speech-synthesis ids
-//! for HTTP hosts, or the installed `.onnx` voices for Piper. Cached in
+//! for HTTP hosts, or the installed voice directories for Piper. Cached in
 //! `provider_model_cache` under the provider key `"tts"`.
 //!
 //! TTS is strictly best-effort: every caller falls back to its non-audio
@@ -55,7 +82,10 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use tokio::io::AsyncWriteExt;
+use std::sync::Once;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 /// Hosted speech endpoints cap the `input` field (OpenAI: 4096 chars). Long
 /// agent replies are truncated to this many characters rather than erroring —
@@ -77,21 +107,27 @@ static HTTP_CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
 });
 
 /// Optional Piper synthesis overrides read from `tts.piper.*`. Each is `None`
-/// when the setting is blank or unparseable, in which case that CLI flag is
-/// omitted and Piper keeps the voice model's own baked-in default — so an
-/// untouched install behaves exactly as before. Only consulted for the Piper
-/// backend; ignored by the hosted engines.
+/// when the setting is blank or unparseable, in which case the engine keeps
+/// the voice model's own baked-in default — so an untouched install behaves
+/// exactly as before. Only consulted for the Piper backend; ignored by the
+/// hosted engines. (The previous `tts.piper.sentence_silence` setting has no
+/// equivalent in the sherpa-onnx engine and is no longer read.)
 #[derive(Debug, Clone, Default)]
 pub struct PiperOptions {
-    /// `--length_scale` (default 1.0): phoneme duration / speaking pace. >1
-    /// slows down, which usually reads as more natural; <1 speeds up.
+    /// Speaking pace. >1 slows down, which usually reads as more natural; <1
+    /// speeds up. Applied at generation time as its inverse — the engine's
+    /// `speed` — so changing it never reloads the model.
     pub length_scale: Option<f32>,
-    /// `--noise_scale` (default 0.667): generator noise / expressiveness.
+    /// Generator noise / expressiveness (default 0.667). Engine-build knob.
     pub noise_scale: Option<f32>,
-    /// `--noise_w` (default 0.8): phoneme-width variability (cadence).
+    /// Phoneme-width variability / cadence (default 0.8). Engine-build knob.
     pub noise_w: Option<f32>,
-    /// `--sentence_silence` (default 0.2): seconds of pause after each sentence.
-    pub sentence_silence: Option<f32>,
+    /// Explicit path to the `axon-local-tts` worker binary (`tts.piper.worker`).
+    /// `None` → `AXON_TTS_WORKER`, then next to the agent binary, then PATH.
+    pub worker: Option<String>,
+    /// Seconds the worker stays alive after the last sentence
+    /// (`tts.piper.idle_secs`, default [`TTS_IDLE_UNLOAD`]).
+    pub idle_secs: Option<u64>,
 }
 
 /// Resolved `tts.*` settings. `None` from [`config_from_settings`] means voice
@@ -111,8 +147,21 @@ pub struct TtsConfig {
 pub fn config_from_settings(settings: &RuntimeSettings) -> Option<TtsConfig> {
     let base_url = settings.resolve(&settings.get_str("tts.base_url", ""));
     let base_url = base_url.trim().trim_end_matches('/').to_string();
-    let model = settings.resolve(&settings.get_str("tts.model", ""));
-    let model = model.trim().to_string();
+    // `tts.base_url = "piper"` is the same server engine as the automatic
+    // first rung, so the enable switch applies to both.
+    if is_piper(&base_url) && !piper_enabled(settings) {
+        return None;
+    }
+    let mut model = settings.resolve(&settings.get_str("tts.model", ""));
+    model = model.trim().to_string();
+    // The dedicated Piper picker wins when the base URL selects Piper, so a
+    // voice chosen on the Settings page applies without also editing tts.model.
+    if is_piper(&base_url) {
+        let picked = settings.resolve(&settings.get_str("tts.piper.voice", ""));
+        if !picked.trim().is_empty() {
+            model = picked.trim().to_string();
+        }
+    }
     if base_url.is_empty() || model.is_empty() {
         return None;
     }
@@ -123,13 +172,105 @@ pub fn config_from_settings(settings: &RuntimeSettings) -> Option<TtsConfig> {
         model,
         voice: voice.trim().to_string(),
         api_key: api_key.trim().to_string(),
-        piper: PiperOptions {
-            length_scale: piper_f32(settings, "tts.piper.length_scale"),
-            noise_scale: piper_f32(settings, "tts.piper.noise_scale"),
-            noise_w: piper_f32(settings, "tts.piper.noise_w"),
-            sentence_silence: piper_f32(settings, "tts.piper.sentence_silence"),
-        },
+        piper: piper_options(settings),
     })
+}
+
+/// The server Piper engine is on unless `tts.piper.enabled` says otherwise.
+/// Turning it off removes both the automatic first rung and the last-resort
+/// fallback; hosted pool / `tts.*` voices then carry every reply.
+fn piper_enabled(settings: &RuntimeSettings) -> bool {
+    settings.get_bool("tts.piper.enabled", true)
+}
+
+/// The `tts.piper.*` synthesis overrides, shared by the settings path and the
+/// automatic Piper fallback (both must honor the same tuning).
+fn piper_options(settings: &RuntimeSettings) -> PiperOptions {
+    let worker = settings.resolve(&settings.get_str("tts.piper.worker", ""));
+    let worker = worker.trim();
+    PiperOptions {
+        length_scale: piper_f32(settings, "tts.piper.length_scale"),
+        noise_scale: piper_f32(settings, "tts.piper.noise_scale"),
+        noise_w: piper_f32(settings, "tts.piper.noise_w"),
+        worker: (!worker.is_empty()).then(|| worker.to_string()),
+        idle_secs: settings
+            .get_str("tts.piper.idle_secs", "")
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|s| *s > 0),
+    }
+}
+
+/// Resolve the `tts.*` settings into a config. When `tts.model` names a
+/// `role = "tts"` pool model, that row's own connection details apply — the
+/// Settings dropdown lists pool names so a selection needs no base_url/key
+/// typing (the row's `voice` falls back to the global `tts.voice`, the same
+/// rule the pool itself uses). Otherwise the literal `tts.*` fields are used.
+/// A named row whose key does not resolve (`${VAR}` still literal) is skipped —
+/// sending the placeholder as a credential just earns a provider 401.
+pub async fn resolved_config(
+    settings: &RuntimeSettings,
+    router: &crate::router::SharedRouter,
+) -> Option<TtsConfig> {
+    let model = settings.resolve(&settings.get_str("tts.model", ""));
+    if let Some(m) =
+        crate::router::pool_model_by_name(router, crate::router::TTS_ROLE, &model).await
+    {
+        let key = settings.resolve(&m.api_key);
+        let k = key.trim();
+        if !k.is_empty() && !(k.starts_with("${") && k.ends_with('}')) {
+            return Some(crate::router::tts_config_for(
+                &m,
+                m.model_id.split(',').next().unwrap_or("").trim(),
+                &key,
+                settings,
+            ));
+        }
+    }
+    config_from_settings(settings)
+}
+
+/// Config for the local Piper engine. The voice is the one picked under
+/// `tts.piper.voice` (or `tts.model` when the base URL already selects Piper);
+/// if neither names an installed voice, the first installed voice is used. The
+/// automatic local rung and the Settings path therefore speak with the same
+/// voice the dashboard shows, instead of silently ignoring the picker.
+/// `None` when no voice is installed, in which case callers keep their no-TTS
+/// behavior (the browser's speech synthesis).
+pub fn piper_fallback_config(settings: &RuntimeSettings) -> Option<TtsConfig> {
+    if !piper_enabled(settings) {
+        return None;
+    }
+    let installed = piper_voices_in(&piper_models_dir());
+    let ids: Vec<String> = installed.iter().map(|c| c.id.clone()).collect();
+    let preferred = settings.resolve(&settings.get_str("tts.piper.voice", ""));
+    let settings_model = settings.resolve(&settings.get_str("tts.model", ""));
+    let base_is_piper = is_piper(&settings.resolve(&settings.get_str("tts.base_url", "")));
+    let voice = pick_piper_voice(
+        &preferred,
+        if base_is_piper { &settings_model } else { "" },
+        &ids,
+    )?;
+    Some(TtsConfig {
+        base_url: PIPER_SENTINEL.to_string(),
+        model: voice,
+        voice: String::new(),
+        api_key: String::new(),
+        piper: piper_options(settings),
+    })
+}
+
+/// First acceptable Piper voice: the explicit pick, then the `tts.model` pick
+/// (when `tts.base_url` is already `piper`), then the first installed voice.
+/// Split out so the precedence is testable without a real settings DB.
+fn pick_piper_voice(preferred: &str, settings_model: &str, installed: &[String]) -> Option<String> {
+    for pick in [preferred.trim(), settings_model.trim()] {
+        if !pick.is_empty() && installed.iter().any(|v| v == pick) {
+            return Some(pick.to_string());
+        }
+    }
+    installed.first().cloned()
 }
 
 /// Read a numeric `tts.piper.*` override from settings.
@@ -271,8 +412,118 @@ fn gemini_native_root(base_url: &str) -> Option<String> {
     }
 }
 
+/// Provider default voice, used when a model row and the `tts.voice` setting
+/// both leave the voice blank — so a `role = "tts"` row needs nothing but a
+/// model_id and a key to speak. Female defaults, per the user's preference.
+/// Keyed on base_url (the same signal the engine dispatch below uses) plus the
+/// model id, because Groq's voice *names* differ per model family: playai-tts
+/// takes `X-PlayAI` names, the Orpheus models (playai-tts's successor) take
+/// lowercase names. An unknown host gets `None` — the voice field stays blank
+/// and the OpenAI path omits it, so the host's own default or error applies.
+fn default_voice(base_url: &str, model: &str) -> Option<&'static str> {
+    let url = base_url.to_ascii_lowercase();
+    let m = model.to_ascii_lowercase();
+    if url.contains("groq") {
+        if m.contains("orpheus") {
+            Some("autumn")
+        } else {
+            Some("Arista-PlayAI")
+        }
+    } else if url.contains("api.openai.com") {
+        Some("nova")
+    } else if url.contains("generativelanguage.googleapis.com") {
+        Some("Kore")
+    } else if url.contains("elevenlabs") {
+        // Rachel — the canonical pre-made voice, present on every account.
+        Some("21m00Tcm4TlvDq8ikWAM")
+    } else {
+        None
+    }
+}
+
+/// Deepgram Speak URL. A row's `base_url` already carries the API version
+/// (`https://api.deepgram.com/v1`), but the Speak routes are versioned
+/// themselves — appending `/v1/speak` verbatim yields `/v1/v1/speak`, a 404.
+fn deepgram_speak_url(base_url: &str, model: &str) -> String {
+    let root = base_url.trim().trim_end_matches('/');
+    let root = root.strip_suffix("/v1").unwrap_or(root);
+    if model.starts_with("flux") {
+        // MP3 is the batch /v2/speak default; asked for explicitly so a future
+        // default change can't silently switch us back to raw PCM (~5x larger,
+        // and it can't be streamed to the browser as-is). No bit_rate: Deepgram
+        // doesn't document Flux's allowed values, and a wrong one is a 400.
+        format!("{}/v2/speak?model={}&encoding=mp3", root, model)
+    } else {
+        // Ask for MP3 explicitly. Deepgram's own docs disagree on the REST
+        // default (mp3 vs linear16 WAV); WAV is ~5x larger per sentence, and the
+        // clients wait for the whole body before playing.
+        format!(
+            "{}/v1/speak?model={}&encoding=mp3&bit_rate=48000",
+            root, model
+        )
+    }
+}
+
+/// Deepgram's native Speak API: the voice IS the model (`aura-2-thalia-en` —
+/// the model id names a speaker, not an engine), auth uses the `Token` scheme,
+/// text rides in a JSON body, and the audio streams back. A row's `voice`
+/// field overrides the spoken voice when set — the same "who speaks" rule
+/// every other engine follows.
+///
+/// Two model families, two endpoints (Deepgram serves them strictly apart):
+///   * `aura-*`  → `/v1/speak`, mp3 streamed back.
+///   * `flux-*`  → `/v2/speak` (batch REST), mp3 streamed back.
+async fn speak_deepgram(cfg: &TtsConfig, input: &str) -> anyhow::Result<SpeechAudio> {
+    // Both families cap input (Aura at 2000, Flux similar) — truncate rather
+    // than hand back a 400.
+    let input: String = input.chars().take(2000).collect();
+    let model = if cfg.voice.trim().is_empty() {
+        cfg.model.trim()
+    } else {
+        cfg.voice.trim()
+    };
+    let url = deepgram_speak_url(&cfg.base_url, model);
+    let mut req = HTTP_CLIENT
+        .post(&url)
+        .json(&serde_json::json!({ "text": input }));
+    // Only attach auth when there is a key — "Token " reads as bad credentials
+    // upstream instead of the missing-configuration case it actually is.
+    if !cfg.api_key.trim().is_empty() {
+        req = req.header("Authorization", format!("Token {}", cfg.api_key.trim()));
+    }
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("speech request to {}", url))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        let snippet: String = body.chars().take(300).collect();
+        anyhow::bail!("speech synthesis failed ({}): {}", status, snippet);
+    }
+
+    // Both families now answer with MP3, so the body is piped straight through
+    // as it synthesizes instead of being collected and wrapped in a WAV here.
+    Ok(SpeechAudio::Streamed(resp))
+}
+
+/// Audio container to request from an OpenAI-shaped `/audio/speech` host. MP3
+/// everywhere it works (small, universally playable), except Groq's Orpheus
+/// models, which reject every other value with a 400 —
+/// "response_format must be one of [wav]" — a request-shape failure the router
+/// would otherwise book against a perfectly healthy key.
+fn response_format_for(base_url: &str, model: &str) -> &'static str {
+    if base_url.to_ascii_lowercase().contains("groq")
+        && model.to_ascii_lowercase().contains("orpheus")
+    {
+        "wav"
+    } else {
+        "mp3"
+    }
+}
+
 /// Synthesize speech, picking the engine from the base URL: `"piper"` runs the
-/// local offline binary, Gemini hosts go through the native `generateContent`
+/// local offline worker process, Gemini hosts go through the native `generateContent`
 /// speech API, everything else POSTs the OpenAI-shaped `{base_url}/audio/speech`.
 /// For the OpenAI path `voice` is omitted when blank so hosts that require one
 /// answer with their own explicit 400 (which the caller treats like any other
@@ -283,22 +534,37 @@ pub async fn speak(cfg: &TtsConfig, text: &str) -> anyhow::Result<SpeechAudio> {
         anyhow::bail!("no text to speak");
     }
 
+    // Voice fallback: row voice → `tts.voice` setting (already merged into the
+    // config by the caller) → provider default. One point of application so
+    // every engine path and every config source (pool, settings, Piper
+    // fallback) behaves the same.
+    let mut cfg = cfg.clone();
+    if cfg.voice.trim().is_empty() {
+        if let Some(v) = default_voice(&cfg.base_url, &cfg.model) {
+            cfg.voice = v.to_string();
+        }
+    }
+
     if is_piper(&cfg.base_url) {
-        return speak_piper(cfg, &input).await;
+        return speak_piper(&cfg, &input).await;
     }
 
     if let Some(root) = gemini_native_root(&cfg.base_url) {
-        return speak_gemini(cfg, &root, &input).await;
+        return speak_gemini(&cfg, &root, &input).await;
     }
 
     if is_elevenlabs(&cfg.base_url) {
-        return speak_elevenlabs(cfg, &input).await;
+        return speak_elevenlabs(&cfg, &input).await;
+    }
+
+    if crate::providers::is_deepgram(&cfg.base_url) {
+        return speak_deepgram(&cfg, &input).await;
     }
 
     let mut body = serde_json::json!({
         "model": cfg.model,
         "input": input,
-        "response_format": "mp3",
+        "response_format": response_format_for(&cfg.base_url, &cfg.model),
     });
     if !cfg.voice.is_empty() {
         body["voice"] = serde_json::Value::String(cfg.voice.clone());
@@ -497,131 +763,349 @@ pub fn is_piper(base_url: &str) -> bool {
     base_url.trim().eq_ignore_ascii_case(PIPER_SENTINEL)
 }
 
-/// At most this many Piper subprocesses at once. Each spawn loads the whole
-/// voice model, so an unbounded pile-up (several clients streaming
-/// per-sentence synthesis) could starve a small server; queueing behind the
-/// gate just delays the audio slightly instead.
-static PIPER_GATE: Lazy<tokio::sync::Semaphore> = Lazy::new(|| tokio::sync::Semaphore::new(2));
+/// Default for how long the worker process stays alive after the last
+/// sentence (`tts.piper.idle_secs` overrides). Long enough to span the gaps
+/// between sentences of one reply and a quick follow-up question; short enough
+/// that an idle server holds none of the engine's ~300 MB.
+const TTS_IDLE_UNLOAD: Duration = Duration::from_secs(600);
+/// How often the reaper checks whether the worker has gone idle.
+const TTS_IDLE_TICK: Duration = Duration::from_secs(15);
+/// Upper bound on one synthesis round-trip. Generous — a single request may
+/// carry a whole reply (up to [`MAX_TTS_CHARS`]) on a slow CPU — but finite, so
+/// a wedged worker is killed and replaced instead of stalling every later
+/// reply behind the mutex.
+const WORKER_REPLY_TIMEOUT: Duration = Duration::from_secs(180);
+/// Magic prefix of every worker response frame (see axon-local-tts `--stdio`).
+const WORKER_FRAME_MAGIC: &[u8; 4] = b"AXTS";
+/// Sanity cap on a frame's payload: 4000 chars of speech is a few minutes of
+/// 22 kHz 16-bit mono (~10 MB). Anything far beyond that is a corrupt stream.
+const WORKER_MAX_FRAME: u32 = 64 * 1024 * 1024;
+/// Worker binary name, looked up next to the agent and then on PATH.
+const WORKER_BIN: &str = "axon-local-tts";
 
-/// Where the Piper binary lives — the release archive from
-/// https://github.com/rhasspy/piper/releases extracted as-is (the exe needs
-/// its sibling `.dll`/`.so` files and `espeak-ng-data/` alongside it, so this
-/// directory holds the whole extracted tree, not just the binary).
-fn piper_bin_path() -> PathBuf {
-    let exe = if cfg!(windows) { "piper.exe" } else { "piper" };
-    axon_core::data_dir().join("piper").join(exe)
+/// A running `axon-local-tts --stdio` child plus the pipes we talk to it on.
+struct TtsWorker {
+    /// Voice + engine-build knobs this process was started with.
+    key: String,
+    child: Child,
+    stdin: ChildStdin,
+    stdout: ChildStdout,
+    last_used: Instant,
+    idle: Duration,
 }
 
-/// Where Piper voice models (`<id>.onnx` + `<id>.onnx.json`) live.
+impl TtsWorker {
+    /// Graceful stop: closing stdin makes the worker's read loop end and the
+    /// process exit (handing all of its memory back to the OS); a worker that
+    /// doesn't leave promptly is killed. Runs detached so neither the reaper
+    /// nor a request ever waits on it.
+    fn shutdown(self) {
+        let TtsWorker {
+            mut child, stdin, ..
+        } = self;
+        drop(stdin);
+        tokio::spawn(async move {
+            if tokio::time::timeout(Duration::from_secs(3), child.wait())
+                .await
+                .is_err()
+            {
+                let _ = child.kill().await;
+            }
+        });
+    }
+}
+
+/// The single warm worker. One slot bounds the footprint to one voice while
+/// speaking and zero when idle. An async mutex, held across the round-trip,
+/// serializes synthesis (it is CPU-bound — queueing delays a sentence slightly
+/// instead of starving a small server) without parking a runtime thread.
+static WORKER: Lazy<tokio::sync::Mutex<Option<TtsWorker>>> =
+    Lazy::new(|| tokio::sync::Mutex::new(None));
+
+/// One idle reaper task for the process lifetime.
+static UNLOAD_REAPER: Once = Once::new();
+
+/// True once the worker has been unused for `idle`. Split out so the reaper's
+/// only decision is testable without spawning a process.
+fn idle_expired(last_used: Instant, now: Instant, idle: Duration) -> bool {
+    now.saturating_duration_since(last_used) >= idle
+}
+
+fn schedule_idle_unload() {
+    UNLOAD_REAPER.call_once(|| {
+        tokio::spawn(async {
+            loop {
+                tokio::time::sleep(TTS_IDLE_TICK).await;
+                // try_lock: a held lock means a synthesis is in flight, which
+                // is the opposite of idle — check again next tick.
+                let Ok(mut slot) = WORKER.try_lock() else {
+                    continue;
+                };
+                let idle = slot
+                    .as_ref()
+                    .is_some_and(|w| idle_expired(w.last_used, Instant::now(), w.idle));
+                if idle {
+                    if let Some(w) = slot.take() {
+                        tracing::debug!("Piper worker idle — stopping it to free its memory");
+                        w.shutdown();
+                    }
+                }
+            }
+        });
+    });
+}
+
+/// Resolve the worker binary: explicit `tts.piper.worker` setting →
+/// `AXON_TTS_WORKER` env → `axon-local-tts` beside the running agent binary →
+/// bare name (PATH lookup). Split from the environment so it's testable.
+fn resolve_worker_binary(
+    setting: Option<&str>,
+    env: Option<&str>,
+    agent_exe: Option<&Path>,
+) -> PathBuf {
+    let file = format!("{WORKER_BIN}{}", std::env::consts::EXE_SUFFIX);
+    if let Some(p) = setting.map(str::trim).filter(|p| !p.is_empty()) {
+        return PathBuf::from(p);
+    }
+    if let Some(p) = env.map(str::trim).filter(|p| !p.is_empty()) {
+        return PathBuf::from(p);
+    }
+    if let Some(sibling) = agent_exe.map(|exe| exe.with_file_name(&file)) {
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    PathBuf::from(file)
+}
+
+fn worker_binary(opts: &PiperOptions) -> PathBuf {
+    let env = std::env::var("AXON_TTS_WORKER").ok();
+    let exe = std::env::current_exe().ok();
+    resolve_worker_binary(opts.worker.as_deref(), env.as_deref(), exe.as_deref())
+}
+
+/// Parse a worker frame header: magic, status byte, payload length.
+/// `Ok((true, n))` = n bytes of WAV follow; `Ok((false, n))` = n bytes of
+/// UTF-8 error message follow.
+fn parse_frame_header(hdr: &[u8; 9]) -> anyhow::Result<(bool, u32)> {
+    if &hdr[..4] != WORKER_FRAME_MAGIC {
+        anyhow::bail!("Piper worker sent a corrupt frame (bad magic)");
+    }
+    let len = u32::from_le_bytes([hdr[5], hdr[6], hdr[7], hdr[8]]);
+    if len > WORKER_MAX_FRAME {
+        anyhow::bail!("Piper worker sent an oversized frame ({len} bytes)");
+    }
+    match hdr[4] {
+        0 => Ok((true, len)),
+        1 => Ok((false, len)),
+        b => anyhow::bail!("Piper worker sent an unknown status byte {b}"),
+    }
+}
+
+fn spawn_worker(
+    bin: &Path,
+    voice_dir: &Path,
+    noise_scale: f32,
+    noise_w: f32,
+    key: String,
+    idle: Duration,
+) -> anyhow::Result<TtsWorker> {
+    let mut child = Command::new(bin)
+        .arg("--stdio")
+        .arg("--model-dir")
+        .arg(voice_dir)
+        // Two synthesis threads — the same CPU budget as before.
+        .args(["--threads", "2"])
+        .arg("--noise-scale")
+        .arg(noise_scale.to_string())
+        .arg("--noise-w")
+        .arg(noise_w.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        // The worker logs load/exit lines to stderr; let them land in the
+        // agent's own log stream.
+        .stderr(Stdio::inherit())
+        // Belt and braces: the worker already exits on stdin EOF, which also
+        // covers the agent being SIGKILLed.
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                anyhow::anyhow!(
+                    "Piper worker binary '{}' not found — build axon-local-tts \
+                     (`cargo build --release` in axon-local-tts/) and put it next to the axon \
+                     binary, on PATH, or set tts.piper.worker to its full path",
+                    bin.display()
+                )
+            } else {
+                anyhow::anyhow!("failed to start Piper worker '{}': {e}", bin.display())
+            }
+        })?;
+    let stdin = child.stdin.take().context("worker stdin")?;
+    let stdout = child.stdout.take().context("worker stdout")?;
+    Ok(TtsWorker {
+        key,
+        child,
+        stdin,
+        stdout,
+        last_used: Instant::now(),
+        idle,
+    })
+}
+
+/// One request/response round-trip on a worker's pipes.
+async fn worker_round_trip(w: &mut TtsWorker, text: &str, speed: f32) -> anyhow::Result<Vec<u8>> {
+    let mut line = serde_json::to_vec(&serde_json::json!({
+        "text": text,
+        "sid": 0,
+        "speed": speed,
+    }))?;
+    line.push(b'\n');
+    w.stdin
+        .write_all(&line)
+        .await
+        .context("write to Piper worker")?;
+    w.stdin.flush().await.context("flush Piper worker stdin")?;
+
+    let mut hdr = [0u8; 9];
+    w.stdout.read_exact(&mut hdr).await.context(
+        "Piper worker exited before answering (voice failed to load? see its log lines)",
+    )?;
+    let (ok, len) = parse_frame_header(&hdr)?;
+    let mut payload = vec![0u8; len as usize];
+    w.stdout
+        .read_exact(&mut payload)
+        .await
+        .context("Piper worker closed mid-frame")?;
+    if ok {
+        Ok(payload)
+    } else {
+        anyhow::bail!(
+            "Piper synthesis failed: {}",
+            String::from_utf8_lossy(&payload)
+        )
+    }
+}
+
+/// Where Piper voice models live: one subdirectory per voice, extracted from a
+/// sherpa-onnx `tts-models` release tarball (a `*.onnx`, `tokens.txt`, and
+/// `espeak-ng-data/` inside each).
 fn piper_models_dir() -> PathBuf {
     axon_core::data_dir().join("piper").join("models")
 }
 
-/// Synthesize via a local Piper subprocess: `piper -m <voice>.onnx -f <tmp> -q`,
-/// text piped to stdin, the WAV read back from the temp file Piper writes.
-///
-/// We deliberately do NOT use `-f -` (stdout). On Windows `piper.exe` opens
-/// stdout in text mode, so every `0x0A` byte of the binary WAV is rewritten to
-/// `0x0D 0x0A`: that corrupts the RIFF/`data` chunk lengths in the header and,
-/// worse, inserts a stray byte before each `0x0A`, shifting every following
-/// 16-bit PCM sample out of alignment — the audio decodes as a harsh crackle
-/// laid over the speech. The inserted `0x0D`s can't be stripped afterward (real
-/// PCM samples legitimately contain `0x0D`), so the fix is to keep the WAV off
-/// stdout entirely. A real output file is byte-exact on every platform; Linux,
-/// where the old stdout path happened to be safe, is unaffected.
-///
-/// Stdin is written from a separate task so a long reply can't deadlock against
-/// Piper filling a pipe before we finish writing.
-async fn speak_piper(cfg: &TtsConfig, input: &str) -> anyhow::Result<SpeechAudio> {
-    let _slot = PIPER_GATE.acquire().await.expect("piper gate never closed");
-    let bin = piper_bin_path();
-    if !bin.is_file() {
-        anyhow::bail!(
-            "Piper binary not found at {} — download it from https://github.com/rhasspy/piper/releases and extract it there",
-            bin.display()
-        );
+/// Locate a voice's engine files inside [`piper_models_dir`]: the directory
+/// named `voice`, the single `*.onnx` in it, its `tokens.txt`, and its
+/// `espeak-ng-data/`. `None` when the voice is absent or incomplete.
+fn piper_voice_files(dir: &Path, voice: &str) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    let d = dir.join(voice);
+    if !d.is_dir() {
+        return None;
     }
-    let voice = cfg.model.trim().trim_end_matches(".onnx");
-    let model_path = piper_models_dir().join(format!("{voice}.onnx"));
-    if !model_path.is_file() {
-        anyhow::bail!(
-            "Piper voice '{}' not found at {} — download the .onnx + .onnx.json from https://huggingface.co/rhasspy/piper-voices into that folder",
-            voice,
-            model_path.display()
-        );
-    }
-
-    // Unique per synthesis: up to PIPER_GATE subprocesses run concurrently, and
-    // each must own its output file.
-    let out_path = std::env::temp_dir().join(format!("axon-piper-{}.wav", uuid::Uuid::new_v4()));
-
-    let mut cmd = tokio::process::Command::new(&bin);
-    cmd.arg("-m")
-        .arg(&model_path)
-        .arg("-f")
-        .arg(&out_path)
-        .arg("-q");
-    // Optional voice-character overrides. Each flag is added only when set, so a
-    // blank setting leaves Piper on the model's own default (see PiperOptions).
-    let p = &cfg.piper;
-    if let Some(v) = p.length_scale {
-        cmd.arg("--length_scale").arg(v.to_string());
-    }
-    if let Some(v) = p.noise_scale {
-        cmd.arg("--noise_scale").arg(v.to_string());
-    }
-    if let Some(v) = p.noise_w {
-        cmd.arg("--noise_w").arg(v.to_string());
-    }
-    if let Some(v) = p.sentence_silence {
-        cmd.arg("--sentence_silence").arg(v.to_string());
-    }
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("spawn piper at {}", bin.display()))?;
-
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    // Piper treats each stdin line as a separate utterance and writes a fresh
-    // WAV for every one, overwriting `-f <path>` — so a multi-paragraph reply
-    // would leave only the last line's audio in the file. Collapsing whitespace
-    // keeps the whole reply as Piper's single utterance / single WAV.
-    let text = input.split_whitespace().collect::<Vec<_>>().join(" ");
-    let writer = tokio::spawn(async move {
-        let _ = stdin.write_all(text.as_bytes()).await;
-        // Dropping closes the pipe, signalling EOF so piper starts synthesis.
-        drop(stdin);
-    });
-
-    let output = child
-        .wait_with_output()
-        .await
-        .context("run piper synthesis")?;
-    let _ = writer.await;
-
-    if !output.status.success() {
-        let _ = std::fs::remove_file(&out_path);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("piper exited with {}: {}", output.status, stderr.trim());
-    }
-
-    // Read then remove regardless of the read's outcome — never leave the temp
-    // WAV behind.
-    let bytes = std::fs::read(&out_path)
-        .with_context(|| format!("read piper output {}", out_path.display()));
-    let _ = std::fs::remove_file(&out_path);
-
-    Ok(SpeechAudio::Buffered {
-        content_type: "audio/wav",
-        bytes: bytes?,
-    })
+    let onnx = std::fs::read_dir(&d)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.extension().and_then(|s| s.to_str()) == Some("onnx"))?;
+    let tokens = d.join("tokens.txt");
+    let espeak = d.join("espeak-ng-data");
+    (tokens.is_file() && espeak.is_dir()).then_some((onnx, tokens, espeak))
 }
 
-/// Voices installed under `dir`: every `<id>.onnx` with a matching
-/// `<id>.onnx.json` sidecar, alphabetical. Split from [`piper_models_dir`]'s
-/// caller so it's testable against a temp directory.
+/// Synthesize via the out-of-process Piper worker (see the module docs for
+/// why it is a process). The first sentence of a conversation pays the worker
+/// spawn + model load (~1 s); later sentences reuse the warm process (~0.3 s)
+/// until [`TTS_IDLE_UNLOAD`] of silence stops it and the OS reclaims every
+/// byte. The worker answers with a ready 16-bit mono WAV.
+///
+/// Any worker failure — crash, timeout, corrupt frame — kills that process so
+/// the next request starts a fresh one, and surfaces as an error the caller
+/// already treats as "fall through to the hosted voices".
+async fn speak_piper(cfg: &TtsConfig, input: &str) -> anyhow::Result<SpeechAudio> {
+    let voice = cfg.model.trim().to_string();
+    let (_model, _tokens, _espeak) =
+        piper_voice_files(&piper_models_dir(), &voice).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Piper voice '{voice}' not found in {} — download a voice tarball from \
+                 https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models and extract \
+                 it there as its own subdirectory (containing the .onnx, tokens.txt and \
+                 espeak-ng-data/)",
+                piper_models_dir().display()
+            )
+        })?;
+    let voice_dir = piper_models_dir().join(&voice);
+
+    // Optional voice-character overrides; blank settings keep the model's own
+    // baked-in defaults (see PiperOptions).
+    let noise_scale = cfg.piper.noise_scale.unwrap_or(0.667);
+    let noise_w = cfg.piper.noise_w.unwrap_or(0.8);
+    // Piper's length_scale (>1 = slower) is the exact inverse of the engine's
+    // per-request `speed`, so pace tuning never restarts the worker.
+    let speed = cfg
+        .piper
+        .length_scale
+        .filter(|v| *v > 0.0)
+        .map_or(1.0, |v| 1.0 / v);
+    let idle = cfg
+        .piper
+        .idle_secs
+        .map_or(TTS_IDLE_UNLOAD, Duration::from_secs);
+    let bin = worker_binary(&cfg.piper);
+    // Voice, engine-build knobs and binary key the warm worker.
+    let key = format!("{}|{voice}|{noise_scale}|{noise_w}", bin.display());
+
+    schedule_idle_unload();
+    let mut slot = WORKER.lock().await;
+    // A worker that died while idle (OOM-killed, crashed) is replaced up
+    // front rather than failing this sentence on a broken pipe.
+    let alive = slot
+        .as_mut()
+        .is_some_and(|w| matches!(w.child.try_wait(), Ok(None)));
+    if !alive || slot.as_ref().map(|w| w.key.as_str()) != Some(key.as_str()) {
+        if let Some(old) = slot.take() {
+            old.shutdown();
+        }
+        *slot = Some(spawn_worker(
+            &bin,
+            &voice_dir,
+            noise_scale,
+            noise_w,
+            key,
+            idle,
+        )?);
+    }
+    let w = slot.as_mut().expect("worker just ensured");
+    w.idle = idle;
+    let result = tokio::time::timeout(WORKER_REPLY_TIMEOUT, worker_round_trip(w, input, speed))
+        .await
+        .unwrap_or_else(|_| {
+            Err(anyhow::anyhow!(
+                "Piper worker took longer than {}s — restarting it",
+                WORKER_REPLY_TIMEOUT.as_secs()
+            ))
+        });
+    match result {
+        Ok(wav) => {
+            w.last_used = Instant::now();
+            Ok(SpeechAudio::Buffered {
+                content_type: "audio/wav",
+                bytes: wav,
+            })
+        }
+        Err(e) => {
+            // A synthesis error *message* leaves the pipe in sync, but a
+            // timeout or I/O error may not — always start clean next time.
+            if let Some(dead) = slot.take() {
+                dead.shutdown();
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Voices installed under `dir`: every subdirectory holding a complete voice
+/// (a `*.onnx` plus `tokens.txt`), alphabetical by directory name. Split from
+/// [`piper_models_dir`]'s caller so it's testable against a temp directory.
 fn piper_voices_in(dir: &Path) -> Vec<ModelChoice> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -630,20 +1114,82 @@ fn piper_voices_in(dir: &Path) -> Vec<ModelChoice> {
         .filter_map(|e| e.ok())
         .filter_map(|e| {
             let path = e.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("onnx") {
+            if !path.is_dir() || piper_voice_files(dir, path.file_name()?.to_str()?).is_none() {
                 return None;
             }
-            let sidecar = PathBuf::from(format!("{}.json", path.display()));
-            if !sidecar.is_file() {
-                return None;
-            }
-            path.file_stem()?.to_str().map(str::to_string)
+            path.file_name()?.to_str().map(str::to_string)
         })
         .collect();
     ids.sort();
     ids.into_iter()
         .map(|id| ModelChoice { id, label: None })
         .collect()
+}
+
+/// Installed Piper voices, for the Settings page's voice picker and the install
+/// endpoint's response. A tiny directory scan — always current.
+pub fn installed_piper_voices() -> Vec<ModelChoice> {
+    piper_voices_in(&piper_models_dir())
+}
+
+/// Voice ids become directory names under the Piper models root, so reject
+/// anything that could escape it.
+pub fn valid_piper_voice_id(id: &str) -> bool {
+    let id = id.trim();
+    !id.is_empty()
+        && id.len() <= 96
+        && !id.starts_with('.')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Install a Piper voice from the sherpa-onnx `tts-models` release by running
+/// the worker binary's `--install-voice` mode. The worker owns the download +
+/// bzip2/tar extraction (the agent deliberately does not link those for this
+/// one-off maintenance path), and it already lives beside the agent.
+///
+/// The id is the catalogue suffix (`en_US-amy-medium`); the worker prefixes
+/// `vits-piper-` for the release URL. Returns the refreshed installed list.
+pub async fn install_piper_voice(
+    settings: &RuntimeSettings,
+    id: &str,
+) -> anyhow::Result<Vec<ModelChoice>> {
+    let id = id.trim();
+    if !valid_piper_voice_id(id) {
+        anyhow::bail!("voice id may only contain letters, digits, '.', '_' and '-'");
+    }
+    if piper_voice_files(&piper_models_dir(), id).is_some() {
+        return Ok(installed_piper_voices());
+    }
+    let bin = worker_binary(&piper_options(settings));
+    let voices_dir = piper_models_dir();
+    let output = tokio::time::timeout(
+        Duration::from_secs(600),
+        Command::new(&bin)
+            .args(["--install-voice", id, "--voices-dir"])
+            .arg(&voices_dir)
+            .output(),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("voice install took longer than 10 minutes"))?
+    .with_context(|| {
+        format!(
+            "start Piper worker '{}' for voice install (build axon-local-tts and put it \
+             beside the agent, on PATH, or set tts.piper.worker)",
+            bin.display()
+        )
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tail: String = stderr.lines().rev().take(4).collect::<Vec<_>>().join(" | ");
+        anyhow::bail!(
+            "voice install failed ({}): {}",
+            output.status,
+            if tail.trim().is_empty() { "no details from worker" } else { tail.trim() }
+        );
+    }
+    Ok(installed_piper_voices())
 }
 
 /// First inline audio blob in a `generateContent` response:
@@ -959,7 +1505,7 @@ mod tests {
     }
 
     #[test]
-    fn piper_voices_lists_only_onnx_with_json_sidecar() {
+    fn piper_voices_lists_only_complete_voice_dirs() {
         let dir = std::env::temp_dir().join(format!(
             "axon-piper-voices-test-{}-{}",
             std::process::id(),
@@ -970,13 +1516,20 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
 
-        // Complete voice: both files present.
-        std::fs::write(dir.join("en_US-lessac-medium.onnx"), b"fake").unwrap();
-        std::fs::write(dir.join("en_US-lessac-medium.onnx.json"), b"{}").unwrap();
-        // Onnx with no sidecar config — download interrupted, must be excluded.
-        std::fs::write(dir.join("en_US-amy-medium.onnx"), b"fake").unwrap();
-        // Unrelated file — must be ignored.
+        // Complete voice: model + tokens + espeak data, as a sherpa-onnx
+        // tts-models tarball extracts.
+        let good = dir.join("en_US-lessac-medium");
+        std::fs::create_dir_all(&good).unwrap();
+        std::fs::write(good.join("model.onnx"), b"fake").unwrap();
+        std::fs::write(good.join("tokens.txt"), b"fake").unwrap();
+        std::fs::create_dir_all(good.join("espeak-ng-data")).unwrap();
+        // Voice dir with no tokens — extraction interrupted, must be excluded.
+        let partial = dir.join("en_US-amy-medium");
+        std::fs::create_dir_all(&partial).unwrap();
+        std::fs::write(partial.join("model.onnx"), b"fake").unwrap();
+        // Unrelated file and subdirectory — must be ignored.
         std::fs::write(dir.join("README.txt"), b"notes").unwrap();
+        std::fs::create_dir_all(dir.join("empty-dir")).unwrap();
 
         let voices = piper_voices_in(&dir);
         let ids: Vec<&str> = voices.iter().map(|c| c.id.as_str()).collect();
@@ -989,6 +1542,141 @@ mod tests {
     fn piper_voices_empty_when_dir_missing() {
         let dir = std::env::temp_dir().join("axon-piper-voices-does-not-exist");
         assert!(piper_voices_in(&dir).is_empty());
+    }
+
+    #[test]
+    fn piper_voice_pick_prefers_explicit_then_settings_then_first() {
+        let installed = vec![
+            "en_US-amy-medium".to_string(),
+            "en_US-hfc_female-medium".to_string(),
+        ];
+        assert_eq!(
+            pick_piper_voice("en_US-hfc_female-medium", "en_US-amy-medium", &installed),
+            Some("en_US-hfc_female-medium".to_string())
+        );
+        assert_eq!(
+            pick_piper_voice("", "en_US-amy-medium", &installed),
+            Some("en_US-amy-medium".to_string())
+        );
+        assert_eq!(
+            pick_piper_voice("", "", &installed),
+            Some("en_US-amy-medium".to_string())
+        );
+        // A stale pick (voice uninstalled since it was saved) falls through.
+        assert_eq!(
+            pick_piper_voice("gone-voice", "", &installed),
+            Some("en_US-amy-medium".to_string())
+        );
+        assert_eq!(pick_piper_voice("", "", &[]), None);
+    }
+
+    #[test]
+    fn piper_install_ids_cannot_escape_the_models_dir() {
+        assert!(valid_piper_voice_id("en_US-amy-medium"));
+        for bad in ["", "../x", "a/b", "a\\b", ".hidden", "a b"] {
+            assert!(!valid_piper_voice_id(bad), "{bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn idle_worker_stops_after_the_quiet_window() {
+        let now = Instant::now();
+        let idle = TTS_IDLE_UNLOAD;
+        assert!(!idle_expired(
+            now,
+            now + idle - Duration::from_secs(1),
+            idle
+        ));
+        assert!(idle_expired(now, now + idle, idle));
+        assert!(idle_expired(now, now + idle + Duration::from_secs(1), idle));
+    }
+
+    #[test]
+    fn worker_frame_headers_parse_and_reject_garbage() {
+        let mut ok = *b"AXTS\0\0\0\0\0";
+        ok[5..9].copy_from_slice(&1234u32.to_le_bytes());
+        assert_eq!(parse_frame_header(&ok).unwrap(), (true, 1234));
+
+        let mut err = ok;
+        err[4] = 1;
+        assert_eq!(parse_frame_header(&err).unwrap(), (false, 1234));
+
+        // A stray line a native lib printed to stdout must not be read as a
+        // length.
+        assert!(parse_frame_header(b"[espeak] ").is_err());
+        let mut bad_status = ok;
+        bad_status[4] = 7;
+        assert!(parse_frame_header(&bad_status).is_err());
+        let mut huge = ok;
+        huge[5..9].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse_frame_header(&huge).is_err());
+    }
+
+    #[test]
+    fn worker_binary_resolution_order() {
+        let exe_name = format!("{WORKER_BIN}{}", std::env::consts::EXE_SUFFIX);
+        // Explicit setting wins over everything.
+        assert_eq!(
+            resolve_worker_binary(Some("/opt/tts/w"), Some("/env/w"), None),
+            PathBuf::from("/opt/tts/w")
+        );
+        // Blank setting falls through to the env var.
+        assert_eq!(
+            resolve_worker_binary(Some("  "), Some("/env/w"), None),
+            PathBuf::from("/env/w")
+        );
+        // A sibling of the agent binary is used only when it exists.
+        let dir = std::env::temp_dir().join(format!("axon-worker-bin-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let agent = dir.join("axon");
+        assert_eq!(
+            resolve_worker_binary(None, None, Some(&agent)),
+            PathBuf::from(&exe_name)
+        );
+        std::fs::write(dir.join(&exe_name), b"").unwrap();
+        assert_eq!(
+            resolve_worker_binary(None, None, Some(&agent)),
+            dir.join(&exe_name)
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // Full engine run: needs a voice installed under the data dir
+    // (deploy/setup-piper.sh) and the axon-local-tts worker binary reachable
+    // (next to the test binary, on PATH, or via AXON_TTS_WORKER), so opt-in
+    // via `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn piper_synthesizes_real_audio_through_the_warm_worker() {
+        let Some(voice) = piper_voices_in(&piper_models_dir()).into_iter().next() else {
+            panic!("no Piper voice installed — run deploy/setup-piper.sh first");
+        };
+        let cfg = TtsConfig {
+            base_url: PIPER_SENTINEL.to_string(),
+            model: voice.id,
+            voice: String::new(),
+            api_key: String::new(),
+            piper: PiperOptions::default(),
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let audio = rt.block_on(speak_piper(&cfg, "Axon speaks."));
+        let SpeechAudio::Buffered {
+            content_type,
+            bytes,
+        } = audio.unwrap()
+        else {
+            panic!("piper must return buffered audio");
+        };
+        assert_eq!(content_type, "audio/wav");
+        // RIFF header + at least a few thousand PCM samples of real speech.
+        assert!(
+            bytes.len() > 8000,
+            "wav suspiciously small: {}",
+            bytes.len()
+        );
+        assert_eq!(&bytes[..4], b"RIFF");
+        // Second call reuses the warm worker and must still work.
+        assert!(rt.block_on(speak_piper(&cfg, "Warm.")).is_ok());
     }
 
     #[test]
@@ -1093,5 +1781,85 @@ mod tests {
         assert_eq!(clamped.chars().count(), MAX_TTS_CHARS);
         // Short input passes through untouched.
         assert_eq!(clamp_input("hi"), "hi");
+    }
+
+    #[test]
+    fn default_voices_cover_known_hosts_and_vary_by_model_family() {
+        // Groq's voice names differ per model family — playai vs orpheus.
+        assert_eq!(
+            default_voice("https://api.groq.com/openai/v1", "playai-tts"),
+            Some("Arista-PlayAI")
+        );
+        assert_eq!(
+            default_voice(
+                "https://api.groq.com/openai/v1",
+                "canopylabs/orpheus-v1-english"
+            ),
+            Some("autumn")
+        );
+        assert_eq!(
+            default_voice("https://api.openai.com/v1", "gpt-4o-mini-tts"),
+            Some("nova")
+        );
+        assert_eq!(
+            default_voice(
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                "gemini-2.5-flash-preview-tts"
+            ),
+            Some("Kore")
+        );
+        assert_eq!(
+            default_voice("https://api.elevenlabs.io/v1", "eleven_multilingual_v2"),
+            Some("21m00Tcm4TlvDq8ikWAM")
+        );
+        // Unknown host: no guess — the OpenAI path omits the field instead.
+        assert_eq!(
+            default_voice("https://self-hosted.example.com/v1", "voice-x"),
+            None
+        );
+    }
+
+    #[test]
+    fn deepgram_speak_url_does_not_double_the_api_version() {
+        // A row's base_url already ends in /v1 — the Speak route is versioned
+        // itself, so this used to become /v1/v1/speak and 404.
+        assert_eq!(
+            deepgram_speak_url("https://api.deepgram.com/v1", "aura-2-thalia-en"),
+            "https://api.deepgram.com/v1/speak?model=aura-2-thalia-en&encoding=mp3&bit_rate=48000"
+        );
+        assert_eq!(
+            deepgram_speak_url("https://api.deepgram.com/v1/", "aura-2-thalia-en"),
+            "https://api.deepgram.com/v1/speak?model=aura-2-thalia-en&encoding=mp3&bit_rate=48000"
+        );
+        // A bare host is accepted too.
+        assert_eq!(
+            deepgram_speak_url("https://api.deepgram.com", "aura-athena-en"),
+            "https://api.deepgram.com/v1/speak?model=aura-athena-en&encoding=mp3&bit_rate=48000"
+        );
+        // Flux voices live on the v2 route, not under v1.
+        assert_eq!(
+            deepgram_speak_url("https://api.deepgram.com/v1", "flux-haley-en"),
+            "https://api.deepgram.com/v2/speak?model=flux-haley-en&encoding=mp3"
+        );
+    }
+
+    #[test]
+    fn groq_orpheus_gets_wav_everything_else_mp3() {
+        assert_eq!(
+            response_format_for(
+                "https://api.groq.com/openai/v1",
+                "canopylabs/orpheus-v1-english"
+            ),
+            "wav"
+        );
+        assert_eq!(
+            response_format_for("https://api.groq.com/openai/v1", "playai-tts"),
+            "mp3"
+        );
+        assert_eq!(
+            response_format_for("https://api.openai.com/v1", "tts-1"),
+            "mp3"
+        );
+        assert_eq!(response_format_for("https://self.host/v1", "any"), "mp3");
     }
 }

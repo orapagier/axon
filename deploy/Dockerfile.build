@@ -1,0 +1,22 @@
+# Build environment for axon deploy binaries.
+#
+# Base is Ubuntu 24.04 so the linked binary's glibc symbol requirements cap at
+# 2.39 — the same version as the GCP server. Two earlier strategies both broke:
+#   - static musl: sherpa-onnx ships only glibc prebuilts (libstdc++ +
+#     glibc ctype internals), so musl cannot link it;
+#   - host-native glibc: this host's glibc is newer than the server's, so the
+#     binary demanded GLIBC_2.43 math symbols the server doesn't have.
+FROM docker.io/library/ubuntu:24.04
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+# Minimal rustup install; the deploy sets RUSTUP_TOOLCHAIN=stable so the
+# workspace rust-toolchain.toml (which lists fmt/clippy components) is bypassed.
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --profile minimal --default-toolchain stable
+ENV PATH=/root/.cargo/bin:$PATH
+# CARGO_HOME must match the volume the deploy script mounts
+# (target-docker/cargo:/usr/local/cargo) or the registry cache is lost on
+# every container, forcing a full crate re-download per deploy.
+ENV CARGO_HOME=/usr/local/cargo

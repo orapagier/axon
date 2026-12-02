@@ -497,6 +497,12 @@ pub fn rate_limit_cooldown_secs(hint: &RateLimitHint, secs_until_utc_midnight: i
     }
 }
 
+/// Recoverable-failure cooldown: retries resume after 2 minutes and double
+/// with each further failure, capped at 1 hour. Auto-expires via the stored
+/// reset time — no explicit un-marking needed.
+const RECOVERABLE_BASE_SECS: i64 = 120;
+const RECOVERABLE_MAX_SECS: i64 = 3600;
+
 impl ModelRecord {
     pub fn is_available(&self) -> bool {
         if !self.enabled {
@@ -530,24 +536,49 @@ impl ModelRecord {
             hint.window
         );
     }
-    /// Record a non-rate-limit error. After `threshold` consecutive errors the
-    /// model is parked as unavailable until the next UTC midnight ("rest of the
-    /// day"), matching the daily rate-limit policy. A genuine success clears the
-    /// counter and reinstates the model immediately via `mark_success`.
-    pub fn mark_error(&mut self, threshold: u32) {
-        self.consecutive_errors += 1;
+    /// Record a non-rate-limit failure the model can recover from on its own
+    /// (timeout, 5xx, transport trouble). The first `threshold - 1` failures
+    /// only count; from `threshold` on the model is parked as unavailable on a
+    /// cooldown that doubles with each further failure (2 min → 1 h). It is
+    /// reinstated automatically when the cooldown passes — [`Self::is_available`]
+    /// compares the stored reset time — and a success clears everything via
+    /// [`Self::mark_success`].
+    pub fn mark_recoverable_error(&mut self, threshold: u32) {
+        self.consecutive_errors = self.consecutive_errors.saturating_add(1);
         if self.consecutive_errors >= threshold {
             self.status = "unavailable".into();
-            let secs = secs_until_next_utc_midnight();
+            let over = (self.consecutive_errors - threshold) as i64;
+            let secs = RECOVERABLE_BASE_SECS
+                .saturating_mul(1i64 << over.clamp(0, 5))
+                .min(RECOVERABLE_MAX_SECS);
             self.rate_limit_reset_at =
                 Some((chrono::Utc::now() + chrono::Duration::seconds(secs)).to_rfc3339());
-            tracing::error!(
-                "{} unavailable after {} consecutive errors; parked until midnight (~{}s)",
+            tracing::warn!(
+                "{} errored {} consecutive time(s); cooling down for {}s",
                 self.name,
-                threshold,
+                self.consecutive_errors,
                 secs
             );
         }
+    }
+
+    /// Park a model whose failure cannot recover without outside action — bad
+    /// or unauthorized key (401), no permission (403), missing/retired model
+    /// (404), unpaid account (402), unresolvable config. Never auto-reinstated:
+    /// `rate_limit_reset_at` stays `None`, which [`Self::is_available`] reads as
+    /// permanently unavailable. The failure category rides in `disabled_reason`
+    /// for the Models page; only a manual reset or a dashboard edit brings the
+    /// model back.
+    pub fn mark_permanently_failed(&mut self, reason: &str) {
+        self.consecutive_errors = 0;
+        self.status = "unavailable".into();
+        self.rate_limit_reset_at = None;
+        self.disabled_reason = Some(reason.to_string());
+        tracing::error!(
+            "{} retired permanently ({}) — will not be retried until manually reset",
+            self.name,
+            reason
+        );
     }
     pub fn mark_success(&mut self, i: u32, o: u32) {
         self.consecutive_errors = 0;
@@ -612,6 +643,7 @@ pub fn provider_base_url(p: &str) -> Option<&'static str> {
         "google" => Some("https://generativelanguage.googleapis.com/v1beta"),
         "groq" => Some("https://api.groq.com/openai/v1"),
         "cerebras" => Some("https://api.cerebras.ai/v1"),
+        "mistral" => Some("https://api.mistral.ai/v1"),
         "nvidia" => Some("https://integrate.api.nvidia.com/v1"),
         "openrouter" => Some("https://openrouter.ai/api/v1"),
         "ollama" => Some("http://localhost:11434/v1"),
@@ -619,6 +651,10 @@ pub fn provider_base_url(p: &str) -> Option<&'static str> {
         // and puts the voice in the request path. Only ever reached by
         // `role = "tts"` models — `providers::call` has no adapter for it.
         "elevenlabs" => Some("https://api.elevenlabs.io/v1"),
+        // Speech-only as well, on its own API: `Token` auth, STT on
+        // `/listen` (raw bytes), TTS on `/speak` (voice = the model). Served by
+        // the dedicated adapters in `stt` / `tts`, keyed off [`is_deepgram`].
+        "deepgram" => Some("https://api.deepgram.com/v1"),
         _ => None,
     }
 }
@@ -627,7 +663,24 @@ pub fn provider_base_url(p: &str) -> Option<&'static str> {
 /// completions. Used to keep them out of the chat router's fallback sweeps and
 /// out of the chat-shaped health probe.
 pub fn is_speech_provider(provider: &str) -> bool {
-    matches!(normalize_provider_name(provider).as_str(), "elevenlabs")
+    matches!(
+        normalize_provider_name(provider).as_str(),
+        "elevenlabs" | "deepgram"
+    )
+}
+
+/// True when a base URL points at Deepgram. Deepgram hosts nothing
+/// OpenAI-shaped — STT is `POST /listen` with raw bytes, TTS is `POST /speak`
+/// with the voice as the model, both authenticated with the `Token` scheme —
+/// so the audio clients dispatch to dedicated adapters on this check. Covers
+/// the global host and Dedicated/regional endpoints (both keep
+/// `.api.deepgram.com` in the name).
+///
+/// shortcut: a self-hosted Deepgram on an unrelated domain is not detected —
+/// the adapters key on the host name, not the provider row. Upgrade: carry the
+/// provider on `SttConfig`/`TtsConfig` when a self-hosted install shows up.
+pub fn is_deepgram(base_url: &str) -> bool {
+    base_url.to_ascii_lowercase().contains("deepgram")
 }
 
 #[cfg(test)]
@@ -640,6 +693,16 @@ mod tests {
         assert_eq!(
             provider_base_url("gemini"),
             Some("https://generativelanguage.googleapis.com/v1beta")
+        );
+    }
+
+    // Regression: Mistral had no default base, so its requests fell through to
+    // the OpenAI fallback URL — where a Mistral key can only 401.
+    #[test]
+    fn mistral_has_a_default_base_url() {
+        assert_eq!(
+            provider_base_url("mistral"),
+            Some("https://api.mistral.ai/v1")
         );
     }
 

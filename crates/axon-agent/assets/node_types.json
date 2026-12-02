@@ -6598,6 +6598,10 @@
       "value": "cerebras"
      },
      {
+      "name": "Mistral AI",
+      "value": "mistral"
+     },
+     {
       "name": "NVIDIA",
       "value": "nvidia"
      },

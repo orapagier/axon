@@ -40,6 +40,10 @@ regex               = "1"
 once_cell           = "1"
 anyhow              = "1"
 thiserror           = "1"
+# No sherpa-onnx here on purpose: local Piper voices are synthesized by the
+# `axon-local-tts --stdio` worker *process* (see src/tts.rs). Linked in-process,
+# onnxruntime's memory never went back to the OS after the engine was dropped,
+# leaving the agent ~250 MB+ above baseline for good after the first reply.
 tracing             = "0.1"
 tracing-subscriber  = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 uuid                = { version = "1",   features = ["v4"] }

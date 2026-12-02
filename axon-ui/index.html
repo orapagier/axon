@@ -16,7 +16,11 @@
     style-src allows 'unsafe-inline' because Vue's :style bindings (canvas node
     positioning, etc.) render as inline style attributes — a real requirement,
     not laziness, and a far smaller XSS vector than inline script. connect-src
-    covers same-origin fetch/XHR plus the dashboard's WebSocket chat (ws:/wss:).
+    covers same-origin fetch/XHR plus the dashboard's WebSocket chat (ws:/wss:)
+    and the optional on-device TTS service on loopback (127.0.0.1/localhost,
+    any port — lib/ttsLocal.js). Without the loopback entries the browser
+    throws "Failed to fetch" before the request leaves the page, including the
+    on-device voice install.
     media-src adds blob: on top of 'self' — spoken replies (ChatPage
     toggleSpeak) play synthesized audio from a blob: URL built with
     URL.createObjectURL, which default-src's 'self' does not cover; without
@@ -27,7 +31,7 @@
     real HTTP response header, which a reverse proxy (see deploy/Caddyfile.example)
     would need to add.
   -->
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; media-src 'self' blob:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self';" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; media-src 'self' blob:; connect-src 'self' ws: wss: http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'self';" />
   <title>Axon Agent</title>
   <link rel="icon" type="image/png" href="/favicon.png" />
   <!--

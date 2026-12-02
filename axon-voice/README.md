@@ -12,7 +12,7 @@ Everything rides the existing dashboard API with `Authorization: Bearer
 
 | Purpose | Endpoint |
 |---|---|
-| Chat | `wss://host/ws?api_key=…` → `{task, session_id}` in, AgentEvent frames out |
+| Chat | `wss://host/ws` with `Sec-WebSocket-Protocol: axon-ws.<key>` → `{task, session_id}` in, AgentEvent frames out |
 | Speech-to-text | `POST /api/audio/transcribe` (multipart WAV) |
 | Text-to-speech | `POST /api/audio/speech` (`{text}` → audio stream) |
 | Voice settings | `GET /api/settings` + `PUT /api/settings/{key}` (`stt.*`/`tts.*`), `POST /api/audio/models` for the model pickers |
@@ -21,8 +21,11 @@ Everything rides the existing dashboard API with `Authorization: Bearer
 The app records 16 kHz mono WAV, so the server's `stt.*` / `tts.*` settings
 must be configured (same requirement as dashboard voice input/replies) — the
 in-app Settings page edits exactly those two groups, mirroring the
-dashboard's Voice Input / Voice Replies sections. Spoken replies fall back to
-Android's built-in TextToSpeech when server TTS fails.
+dashboard's Voice Input / Voice Replies sections. Spoken replies use the same
+server ladder as the dashboard (server Piper → `role = "tts"` pool → `tts.*`
+settings) and fall back to Android's built-in TextToSpeech when server TTS
+fails. The dashboard's optional on-device engine is a desktop/browser feature
+and is not used by this app.
 
 ## The three invocation paths
 

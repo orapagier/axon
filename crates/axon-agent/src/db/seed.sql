@@ -125,7 +125,7 @@ INSERT OR IGNORE INTO settings VALUES
 -- These are on-instance snapshots only, not off-site disaster recovery.
 INSERT OR IGNORE INTO settings VALUES
     ('backup.enabled',        'true', 'bool', 'Back up axon.db and crm.db daily to the Files page directory (local, on-instance — off-site copy is the operator''s responsibility)', 'backup', datetime('now')),
-    ('backup.retention_days', '14',   'int',  'Days to keep local database backups before pruning', 'backup', datetime('now'));
+    ('backup.keep_count',     '3',    'int',  'Newest local database backups kept per database (axon.db and crm.db separately); older snapshots are pruned after each backup', 'backup', datetime('now'));
 
 -- Embeddings provider (semantic tool-router tier + long-term memory recall).
 -- One OpenAI-compatible code path; switching providers is a settings change:
@@ -164,11 +164,14 @@ INSERT OR IGNORE INTO settings VALUES
     ('tts.model',    '', 'string', 'Speech-synthesis model. Pick from the dropdown (prefetched from tts.base_url''s /models catalogue) or type any ID (e.g. playai-tts on Groq, gpt-4o-mini-tts on OpenAI, gemini-2.5-flash-preview-tts on Gemini, or an installed voice like en_US-lessac-medium when tts.base_url is "piper").', 'tts', datetime('now')),
     ('tts.voice',    '', 'string', 'Voice name, required by most providers (Groq playai-tts: Fritz-PlayAI, Arista-PlayAI, …; OpenAI: alloy, echo, nova, …; Gemini: Kore, Puck, Zephyr, Charon, …).', 'tts', datetime('now')),
     ('tts.api_key',  '', 'string', 'API key for the speech endpoint; a ${VAR} placeholder resolves from settings then environment (e.g. ${GROQ_API_KEY}).', 'tts', datetime('now')),
+    ('tts.piper.enabled', 'true', 'bool', 'Serve replies with the local Piper voice on the server (free, offline) before hosted models. Off skips the server Piper engine entirely — role=tts pool models and tts.* settings speak instead, with the browser voice as the last fallback. The dashboard''s on-device engine is a separate per-device switch.', 'tts', datetime('now')),
     ('tts.piper.length_scale',    '', 'float', 'Piper only: speaking pace (--length_scale, model default 1.0). Above 1 slows down, which usually sounds more natural — try 1.05–1.12; below 1 speeds up. Blank keeps the voice''s own default.', 'tts', datetime('now')),
     ('tts.piper.noise_scale',     '', 'float', 'Piper only: expressiveness / generator noise (--noise_scale, model default 0.667). Slightly higher adds pitch variation and life; too high gets warbly. Blank keeps the default.', 'tts', datetime('now')),
     ('tts.piper.noise_w',         '', 'float', 'Piper only: cadence variability, i.e. phoneme-width noise (--noise_w, model default 0.8). Higher varies rhythm/timing between words. Blank keeps the default.', 'tts', datetime('now')),
     ('tts.piper.sentence_silence','', 'float', 'Piper only: seconds of pause after each sentence (--sentence_silence, model default 0.2). Raise for more breathing room between sentences. Blank keeps the default.', 'tts', datetime('now')),
-    ('tts.prefer_local', '', 'bool', 'Local Piper speaks first: the hosted voices (role=tts pool models, tts.* settings) only get a reply when Piper is not installed or fails to synthesize. Off keeps the hosted-first order (pool → tts.* → Piper). The dashboard''s browser voice, when selected, always speaks before any of these.', 'tts', datetime('now'));
+    ('tts.piper.worker',          '', 'string', 'Piper only: path to the axon-local-tts worker binary that synthesizes local voices in its own process. Blank looks next to the axon binary, then AXON_TTS_WORKER, then PATH.', 'tts', datetime('now')),
+    ('tts.piper.idle_secs',       '', 'int', 'Piper only: seconds the local voice worker stays loaded after the last sentence (default 600). It is a separate process, so when it stops the server gets all of its memory (~300 MB) back. Higher = fewer cold starts, lower = memory freed sooner.', 'tts', datetime('now')),
+    ('tts.piper.voice',           '', 'string', 'Piper only: installed voice directory the server speaks with. Pick one in the Voice Replies panel; the dashboard can install more from the sherpa-onnx catalogue. Blank uses tts.model when tts.base_url is "piper", else the first installed voice.', 'tts', datetime('now'));
 
 -- CRM agent access. Read tools are always agent-callable; the write tools
 -- (create/update/delete/convert/archive/restore) are gated per-tool via the

@@ -14,6 +14,8 @@
 //!   audio models available at a given base URL (`{kind: "stt"|"tts"}`).
 //!   Served from the `provider_model_cache` (daily prefetch sweep) with a
 //!   live-fetch fallback, mirroring `/api/models/available` for chat models.
+//! * `POST /api/audio/piper/install` — install a server-side Piper voice by
+//!   catalogue id, then return the refreshed installed-voice list.
 
 use super::*;
 use axum::body::Body;
@@ -95,26 +97,23 @@ pub async fn speak_text(State(state): State<AppState>, Json(payload): Json<Value
         )
             .into_response();
     }
-    // `tts.prefer_local` inverts the hosted-vs-local order: local Piper speaks
-    // first — free and offline, so voice replies survive hosted-pool outages —
-    // and the hosted voices only get the reply when Piper is not installed or
-    // fails. Off (default) keeps the hosted-first ladder below.
-    if state.settings.get_bool("tts.prefer_local", false) {
-        if let Some(cfg) = crate::tts::piper_fallback_config(&state.settings) {
-            match crate::tts::speak(&cfg, &text).await {
-                Ok(audio) => {
-                    tracing::info!(
-                        "speech served by local Piper voice '{}' (tts.prefer_local)",
-                        cfg.model
-                    );
-                    return speech_response(audio);
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "Piper (tts.prefer_local) failed: {:#}, falling through to hosted voices",
-                        e
-                    );
-                }
+    // Local Piper speaks before every hosted voice when it is enabled (see
+    // `tts.piper.enabled`): free, offline, and never waits on a cloud key. The
+    // dashboard's on-device engine is tried by the browser before this whole
+    // endpoint (see axon-ui/src/lib/ttsLocal.js), so this rung is the second
+    // step of: device → server Piper → cloud. Hosted voices only get the reply
+    // when Piper is not installed, is switched off, or fails.
+    if let Some(cfg) = crate::tts::piper_fallback_config(&state.settings) {
+        match crate::tts::speak(&cfg, &text).await {
+            Ok(audio) => {
+                tracing::info!("speech served by local Piper voice '{}'", cfg.model);
+                return speech_response(audio);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "Piper failed: {:#}, falling through to hosted voices",
+                    e
+                );
             }
         }
     }
@@ -146,34 +145,37 @@ pub async fn speak_text(State(state): State<AppState>, Json(payload): Json<Value
         Some(cfg) => match crate::tts::speak(&cfg, &text).await {
             Ok(audio) => speech_response(audio),
             Err(e) => {
-                tracing::warn!("TTS synthesis failed ({}): {:#}, trying Piper", cfg.model, e);
+                tracing::warn!(
+                    "TTS synthesis failed ({}): {:#}, trying Piper",
+                    cfg.model,
+                    e
+                );
                 piper_fallback(&state, &text, e).await
             }
         },
         // Nothing configured at all — Piper *is* the voice when it's installed.
-        None => piper_fallback(
-            &state,
-            &text,
-            anyhow::anyhow!("text-to-speech is not configured"),
-        )
-        .await,
+        None => {
+            piper_fallback(
+                &state,
+                &text,
+                anyhow::anyhow!("text-to-speech is not configured"),
+            )
+            .await
+        }
     }
 }
 
 /// The last rung of the TTS ladder: local Piper on its first installed voice.
-/// Piper being absent or failing returns the same non-2xx JSON the callers
-/// already treat as "no server TTS" (the Chat page falls back to browser
-/// speech synthesis), so a missing install changes nothing.
-async fn piper_fallback(
-    state: &AppState,
-    text: &str,
-    upstream_error: anyhow::Error,
-) -> Response {
+/// Piper being absent, switched off (`tts.piper.enabled`), or failing returns
+/// the same non-2xx JSON the callers already treat as "no server TTS" (the Chat
+/// page falls back to browser speech synthesis), so a missing install changes
+/// nothing.
+async fn piper_fallback(state: &AppState, text: &str, upstream_error: anyhow::Error) -> Response {
     let Some(cfg) = crate::tts::piper_fallback_config(&state.settings) else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
-                "error": format!("{upstream_error:#} — and Piper is not installed locally. Add a model with role \"tts\" on the Models page (its key must resolve — put DEEPGRAM_API_KEY or the provider's variable in .env and restart), or set tts.base_url, tts.model and tts.api_key under Settings → Voice Replies, or install Piper (deploy/setup-piper.sh).")
+                "error": format!("{upstream_error:#} — and Piper is not installed or is disabled (tts.piper.enabled). Add a model with role \"tts\" on the Models page (its key must resolve — put DEEPGRAM_API_KEY or the provider's variable in .env and restart), or set tts.base_url, tts.model and tts.api_key under Settings → Voice Replies, or install/enable Piper (deploy/setup-piper.sh).")
             })),
         )
             .into_response();
@@ -230,6 +232,34 @@ fn speech_response(audio: crate::tts::SpeechAudio) -> Response {
             bytes,
         )
             .into_response(),
+    }
+}
+
+/// Install a server-side Piper voice from the sherpa-onnx catalogue. Body:
+/// `{voice}` (e.g. `en_US-amy-medium`). Runs the worker binary's one-shot
+/// `--install-voice` mode, which downloads and extracts the tarball into the
+/// same directory the automatic local rung scans. The response carries the
+/// refreshed voice list so the Settings picker updates in place.
+pub async fn install_piper_voice(
+    State(state): State<AppState>,
+    Json(payload): Json<Value>,
+) -> Json<Value> {
+    let voice = payload
+        .get("voice")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if !crate::tts::valid_piper_voice_id(voice) {
+        return Json(json!({
+            "error": "voice id may only contain letters, digits, '.', '_' and '-'"
+        }));
+    }
+    match crate::tts::install_piper_voice(&state.settings, voice).await {
+        Ok(voices) => Json(json!({"ok": true, "voices": voices})),
+        Err(e) => {
+            tracing::warn!("Piper voice install '{}' failed: {:#}", voice, e);
+            Json(json!({"error": format!("{e:#}")}))
+        }
     }
 }
 

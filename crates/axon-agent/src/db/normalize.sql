@@ -104,6 +104,13 @@ DELETE FROM settings WHERE key IN (
     'agent.request_timeout_max_secs'
 );
 
+-- Backup retention is count-based now (newest N per database), not age-based.
+DELETE FROM settings WHERE key = 'backup.retention_days';
+
+-- The speech ladder is fixed now (device → server Piper → role=tts pool →
+-- tts.* → browser voice); the old cloud-first invert no longer exists.
+DELETE FROM settings WHERE key = 'tts.prefer_local';
+
 -- Settings-page cleanup (2026-07): drop rows nothing reads anymore. The Facebook
 -- webhook takes app_secret/verify_token from credentials.json and its built-in
 -- auto-reply pipeline was replaced by workflow dispatch; the two scheduler knobs

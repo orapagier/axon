@@ -29,6 +29,10 @@ pub enum RouterAlert {
         model_name: String,
         model_id: String,
     },
+    /// A permanent failure retired the model — queued once per transition so
+    /// the alert drain can persist it (disable the DB row, or delete it for
+    /// runtime-added models).
+    ModelRetired { model_name: String, reason: String },
 }
 
 pub struct RouterState {
@@ -127,6 +131,12 @@ pub fn format_alerts(alerts: &[RouterAlert]) -> String {
                         model_name, model_id, error
                     ));
                 }
+            }
+            RouterAlert::ModelRetired { model_name, reason } => {
+                lines.push(format!(
+                    "- 🚫 {} retired permanently ({}) — it will not be retried until manually reset.",
+                    model_name, reason
+                ));
             }
             RouterAlert::UsedPaidFallback {
                 model_name,
@@ -717,6 +727,33 @@ pub async fn call_llm_with_options(
     anyhow::bail!("All models exhausted — check API keys or wait for rate limits to reset")
 }
 
+/// Book a non-429 failure against a model. Recoverable categories (timeout,
+/// server outage, transport trouble, anything unrecognized) cool it down on a
+/// short auto-expiring window; permanent ones (401/402/403/404, unresolvable
+/// config) retire it with no auto reset and queue a [`RouterAlert::ModelRetired`]
+/// so the DB row is disabled — or deleted, for runtime-added models — at the
+/// next alert drain.
+async fn book_failure(
+    m: &mut ModelRecord,
+    alerts: &Mutex<Vec<RouterAlert>>,
+    err: &anyhow::Error,
+    threshold: u32,
+) {
+    let category = classify_health_error(&err.to_string());
+    if PERMANENT_FAILURES.contains(&category) {
+        let fresh = !(m.status == "unavailable" && m.rate_limit_reset_at.is_none());
+        m.mark_permanently_failed(category);
+        if fresh {
+            alerts.lock().await.push(RouterAlert::ModelRetired {
+                model_name: m.name.clone(),
+                reason: category.to_string(),
+            });
+        }
+    } else {
+        m.mark_recoverable_error(threshold);
+    }
+}
+
 async fn try_call(
     model_name: &str,
     messages: &[Message],
@@ -746,6 +783,14 @@ async fn try_call(
             anyhow::bail!("not available");
         }
         let resolved_key = settings.resolve(&m.api_key);
+        // An empty or still-unresolved `${VAR}` key is a configuration gap, not
+        // a model failure: skip the model rather than call the provider with a
+        // placeholder (which would 401 and permanently retire it). Same rule as
+        // model_cache::is_usable_key.
+        let k = resolved_key.trim();
+        if k.is_empty() || (k.starts_with("${") && k.ends_with('}')) {
+            anyhow::bail!("not available");
+        }
         (
             m.clone(),
             m.model_id.clone(),
@@ -824,13 +869,16 @@ async fn try_call(
         };
 
         let provider_options = ProviderCallOptions {
-            stream_sink: if options.stream_sink.is_some()
-                && unique_tools.is_empty()
-                && !options
-                    .stream_sink
-                    .as_ref()
-                    .map(|sink| sink.has_started())
-                    .unwrap_or(false)
+            // Stream on every turn, tool turns included: pre-tool chatter and
+            // the final answer both reach the client live. A sink that already
+            // produced tokens must NOT be handed to a failover attempt — the
+            // partial output is already on the wire, so re-streaming a second
+            // model's tokens would splice two answers together.
+            stream_sink: if !options
+                .stream_sink
+                .as_ref()
+                .map(|sink| sink.has_started())
+                .unwrap_or(false)
             {
                 options.stream_sink.clone()
             } else {
@@ -964,13 +1012,14 @@ async fn try_call(
     if let Some((e, is_rl, is_timeout, failed_model_id)) = last_error {
         let consecutive = {
             let mut g = router.lock().await;
+            let alerts = g.alerts.clone();
             match g.find_mut(model_name) {
                 Some(m) => {
                     if is_rl {
                         let hint = parse_rate_limit_hint(&e.to_string());
                         m.mark_rate_limited(&hint);
                     } else {
-                        m.mark_error(threshold);
+                        book_failure(m, &alerts, &e, threshold).await;
                     }
                     m.consecutive_errors
                 }
@@ -1112,12 +1161,13 @@ pub async fn generate_image_with_model(
     let (e, is_rl) = last_error.expect("model_ids is non-empty, so at least one attempt ran");
     {
         let mut g = router.lock().await;
+        let alerts = g.alerts.clone();
         if let Some(m) = g.find_mut(model_name) {
             if is_rl {
                 let hint = parse_rate_limit_hint(&e.to_string());
                 m.mark_rate_limited(&hint);
             } else {
-                m.mark_error(threshold);
+                book_failure(m, &alerts, &e, threshold).await;
             }
         }
     }
@@ -1128,11 +1178,18 @@ pub async fn generate_image_with_model(
 /// model. Kept out of every chat pool and out of the chat-shaped health probe.
 pub const TTS_ROLE: &str = "tts";
 
-/// True for a model that synthesizes speech and therefore cannot serve a chat
-/// completion. Matched on the role *or* the provider so a row that was tagged
-/// one way but not the other is still kept out of the chat paths.
+/// True for a model that speaks or transcribes and therefore cannot serve a
+/// chat completion. Matched on the role *or* the provider so a row that was
+/// tagged one way but not the other is still kept out of the chat paths (and,
+/// for probing, sent to the identity endpoint instead of a doomed
+/// `/chat/completions` ping). A blank-role row on a chat provider has no
+/// provider signal — Groq hosts chat and whisper from one key — so its
+/// model-id gets the STT heuristic as a last resort.
 pub fn is_speech_model(m: &ModelRecord) -> bool {
-    m.role == TTS_ROLE || is_speech_provider(&m.provider)
+    m.role == TTS_ROLE
+        || m.role == STT_ROLE
+        || is_speech_provider(&m.provider)
+        || (m.role.is_empty() && crate::stt::looks_like_stt_model(&m.model_id))
 }
 
 /// How many models one utterance may burn before giving up. Speech providers
@@ -1171,7 +1228,7 @@ pub struct TtsRoute {
 /// Build the `tts::TtsConfig` a single router model describes. `voice` falls
 /// back to the global `tts.voice` when the row leaves it blank, so a pool added
 /// on top of an existing TTS install keeps the voice it already spoke in.
-fn tts_config_for(
+pub(crate) fn tts_config_for(
     model: &ModelRecord,
     model_id: &str,
     api_key: &str,
@@ -1236,7 +1293,14 @@ fn record_tts_failure(model: &mut ModelRecord, err: &anyhow::Error, threshold: u
             {
                 model.mark_rate_limited(&parse_rate_limit_hint(&text));
             } else {
-                model.mark_error(threshold);
+                // TTS has no alert drain here, so a permanent retirement is
+                // process-lifetime only (no DB disable/delete).
+                let category = classify_health_error(&text);
+                if PERMANENT_FAILURES.contains(&category) {
+                    model.mark_permanently_failed(category);
+                } else {
+                    model.mark_recoverable_error(threshold);
+                }
             }
         }
     }
@@ -1368,6 +1432,7 @@ pub async fn speak_with_router(
         for model_id in &model_ids {
             let cfg = tts_config_for(&model, model_id, &api_key, settings);
             tracing::info!("→ {} / {} (speech)", model.name, cfg.model);
+            let started = Instant::now();
             let attempt = tokio::time::timeout(
                 Duration::from_secs(timeout_secs),
                 crate::tts::speak(&cfg, text),
@@ -1375,6 +1440,16 @@ pub async fn speak_with_router(
             .await;
             match attempt {
                 Ok(Ok(audio)) => {
+                    // Time to first byte (headers) for streamed engines, full
+                    // synthesis for buffered ones — the number to compare
+                    // providers on.
+                    tracing::info!(
+                        "✓ {} / {} speech ready in {} ms ({} chars)",
+                        model.name,
+                        model_id,
+                        started.elapsed().as_millis(),
+                        text.chars().count()
+                    );
                     {
                         let mut g = router.lock().await;
                         if let Some(m) = g.find_mut(&model.name) {
@@ -1426,6 +1501,208 @@ pub async fn speak_with_router(
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no TTS model could serve this request")))
 }
 
+/// Router role that marks a model as a transcriber rather than a chat model.
+/// Kept out of every chat pool and probed like speech (identity endpoint, no
+/// billed call). Deliberately separate from [`TTS_ROLE`]: one row is one
+/// endpoint direction — a `/audio/transcriptions` host cannot synthesize and a
+/// `/audio/speech` host cannot transcribe — so failover between them in a
+/// shared pool would rotate into models that can never serve the request.
+pub const STT_ROLE: &str = "stt";
+
+/// How many models one transcription may burn before giving up. Same billing
+/// logic as [`TTS_MAX_ATTEMPTS`]: a failover re-uploads the whole clip, and
+/// transcription is billed per minute of audio.
+const STT_MAX_ATTEMPTS: usize = 3;
+
+/// Build the `stt::SttConfig` a single router model describes. `language`
+/// falls back to the global `stt.language` when the row has no language of its
+/// own (the models table has no language column) — the same pattern
+/// [`tts_config_for`] uses for `voice` → `tts.voice`.
+pub(crate) fn stt_config_for(
+    model: &ModelRecord,
+    model_id: &str,
+    api_key: &str,
+    settings: &RuntimeSettings,
+) -> crate::stt::SttConfig {
+    let base_url = model
+        .base_url
+        .clone()
+        .filter(|b| !b.trim().is_empty())
+        .or_else(|| provider_base_url(&model.provider).map(str::to_string))
+        .unwrap_or_default();
+    let language = settings.resolve(&settings.get_str("stt.language", ""));
+    crate::stt::SttConfig {
+        base_url: base_url.trim().trim_end_matches('/').to_string(),
+        model: model_id.to_string(),
+        api_key: api_key.to_string(),
+        language: language.trim().to_string(),
+    }
+}
+
+/// True when any `role = "stt"` model is configured and enabled. Callers gate
+/// voice handling on this together with the `stt.*` settings.
+pub async fn has_stt_pool(router: &SharedRouter) -> bool {
+    !router.lock().await.pool_indices(STT_ROLE).is_empty()
+}
+
+/// The record behind a settings-side model selection: `stt.model` / `tts.model`
+/// may hold either a raw model id (used with the literal `stt.*` / `tts.*`
+/// endpoint fields) or the *name* of a pool model, in which case the row's own
+/// connection details apply and nothing has to be typed by hand. Disabled rows
+/// don't count — a picked-but-disabled model must not serve the fallback.
+pub async fn pool_model_by_name(
+    router: &SharedRouter,
+    role: &str,
+    name: &str,
+) -> Option<ModelRecord> {
+    let g = router.lock().await;
+    g.models
+        .iter()
+        .find(|m| m.role == role && m.enabled && m.name.eq_ignore_ascii_case(name.trim()))
+        .cloned()
+}
+
+/// Transcribe one clip through the `role = "stt"` model pool, rotating to the
+/// next model when one is rate-limited, out of quota, or erroring.
+///
+/// Mirrors [`speak_with_router`] and shares its machinery —
+/// `build_priority_order` (priority tiers, round-robin across keys),
+/// `${VAR}` key resolution, comma-separated `model_id` failover, and the same
+/// `mark_success` / failure bookkeeping the Models page and Homeostasis read.
+/// No sticky pin: transcription has no speaker-identity concern like a voice
+/// does, so every request rotates freely and spreads load across keys.
+///
+/// `Ok(None)` means the pool is empty — no `role = "stt"` model is configured
+/// at all — which is the caller's cue to fall back to the `stt.*` settings.
+/// `Err` means the pool exists but every candidate failed.
+pub async fn transcribe_with_router(
+    router: &SharedRouter,
+    settings: &RuntimeSettings,
+    bytes: Vec<u8>,
+    filename: &str,
+    mime: &str,
+) -> anyhow::Result<Option<String>> {
+    let threshold = settings.error_threshold();
+
+    // Same prechecks `stt::transcribe` enforces, here so a rejected clip fails
+    // without being charged against any model's health.
+    if bytes.is_empty() {
+        anyhow::bail!("no audio data");
+    }
+    if bytes.len() > crate::stt::MAX_AUDIO_BYTES {
+        anyhow::bail!(
+            "recording too large ({} MB) — transcription endpoints accept up to 25 MB",
+            bytes.len() / (1024 * 1024)
+        );
+    }
+
+    // Candidate order, resolved under one lock and released before any I/O.
+    let candidates: Vec<(ModelRecord, String, u64)> = {
+        let mut g = router.lock().await;
+        let start = g.global_index;
+        g.global_index = g.global_index.wrapping_add(1);
+        let pool = g.pool_indices(STT_ROLE);
+        if pool.is_empty() {
+            return Ok(None);
+        }
+        build_priority_order(&g.models, &pool, start)
+            .into_iter()
+            .take(STT_MAX_ATTEMPTS)
+            .map(|mi| {
+                let m = &g.models[mi];
+                let key = settings.resolve(&m.api_key);
+                // Transcription latency scales with clip length; a chat-tuned
+                // `timeout_secs` (15–45s) would abort a healthy long clip —
+                // the same floor `speak_with_router` and
+                // `generate_image_with_model` apply.
+                let timeout = m.timeout_secs.unwrap_or(0).max(120);
+                (m.clone(), key, timeout)
+            })
+            .collect()
+    };
+
+    let mut last_error: Option<anyhow::Error> = None;
+    for (model, api_key, timeout_secs) in candidates {
+        if api_key.trim().is_empty() {
+            last_error = Some(anyhow::anyhow!(
+                "STT model '{}' has no API key after resolution; check AXON_MASTER_KEY and \
+                 provider environment variables on the server",
+                model.name
+            ));
+            continue;
+        }
+        if api_key.starts_with("${") && api_key.ends_with('}') {
+            last_error = Some(anyhow::anyhow!(
+                "STT model '{}' has unresolved API key placeholder {}; check .env loading or \
+                 server environment configuration",
+                model.name,
+                api_key
+            ));
+            continue;
+        }
+
+        // Same comma-separated failover convention as the chat and TTS paths.
+        let model_ids: Vec<String> = model
+            .model_id
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let model_ids = if model_ids.is_empty() {
+            vec![String::new()]
+        } else {
+            model_ids
+        };
+
+        let mut failed: Option<anyhow::Error> = None;
+        for model_id in &model_ids {
+            let cfg = stt_config_for(&model, model_id, &api_key, settings);
+            tracing::info!("→ {} / {} (transcribe)", model.name, cfg.model);
+            let attempt = tokio::time::timeout(
+                Duration::from_secs(timeout_secs),
+                crate::stt::transcribe(&cfg, bytes.clone(), filename, mime),
+            )
+            .await;
+            match attempt {
+                Ok(Ok(text)) => {
+                    let mut g = router.lock().await;
+                    if let Some(m) = g.find_mut(&model.name) {
+                        // Usage gauge only: clip bytes stand in for the
+                        // audio-minutes figure providers actually bill.
+                        m.mark_success(bytes.len() as u32, 0);
+                    }
+                    return Ok(Some(text));
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!(
+                        "✗ {} / {} transcription failed: {}",
+                        model.name,
+                        model_id,
+                        e
+                    );
+                    failed = Some(e);
+                }
+                Err(_elapsed) => {
+                    failed = Some(anyhow::anyhow!(
+                        "transcription timed out after {}s",
+                        timeout_secs
+                    ));
+                }
+            }
+        }
+
+        if let Some(e) = failed {
+            let mut g = router.lock().await;
+            if let Some(m) = g.find_mut(&model.name) {
+                record_tts_failure(m, &e, threshold);
+            }
+            last_error = Some(e);
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no STT model could serve this request")))
+}
+
 /// Health probe for a speech model: list what the key can reach, rather than
 /// synthesize with it. Costs no characters, and still surfaces the failures a
 /// health check is for — a bad key, a wrong base URL, an unreachable host.
@@ -1439,10 +1716,16 @@ async fn probe_speech_model(m: &ModelRecord) -> Result<(), String> {
     if base_url.is_empty() {
         return Err("speech model has no base_url and its provider has no default".to_string());
     }
-    crate::tts::list_tts_models(&base_url, &m.api_key)
-        .await
-        .map(|_| ())
-        .map_err(|e| format!("{:#}", e))
+    // Deepgram's catalogue is its own shape (`Token` auth, no `data[]`), so the
+    // OpenAI-shaped TTS lister can't read it — route by provider.
+    let listing = if crate::providers::is_speech_provider(&m.provider)
+        && crate::providers::normalize_provider_name(&m.provider) == "deepgram"
+    {
+        crate::providers::list_available_models("deepgram", Some(&base_url), &m.api_key).await
+    } else {
+        crate::tts::list_tts_models(&base_url, &m.api_key).await
+    };
+    listing.map(|_| ()).map_err(|e| format!("{:#}", e))
 }
 
 pub async fn get_status(router: &SharedRouter) -> Vec<serde_json::Value> {
@@ -1679,6 +1962,20 @@ const FAILURE_CATEGORIES: &[&str] = &[
     "unreachable",
     "misconfigured",
     "error",
+];
+
+/// Failure categories that cannot recover on their own — the router retires
+/// the model instead of parking it on a cooldown (see `book_failure`).
+/// Deliberately excludes `bad_request`: a 400 can originate in OUR payload
+/// (an unsupported parameter, a tool-format mismatch), and one bad request
+/// must not retire every model it is routed to; those cool down like any
+/// transient failure instead.
+const PERMANENT_FAILURES: &[&str] = &[
+    "invalid_key",
+    "forbidden",
+    "not_found",
+    "payment_required",
+    "misconfigured",
 ];
 
 /// Map a probe's error message to a fixed failure category (a `FAILURE_CATEGORIES`
@@ -2092,6 +2389,101 @@ mod reload_tests {
         assert_eq!(a.total_output_tokens, 30);
     }
 
+    /// A recoverable failure (timeout/5xx) parks the model on a short,
+    /// auto-expiring cooldown — never until midnight.
+    #[test]
+    fn recoverable_failure_cooldown_is_short_and_expires() {
+        let mut m = model("a");
+        m.mark_recoverable_error(3);
+        m.mark_recoverable_error(3);
+        assert!(m.is_available(), "below threshold: still routable");
+        m.mark_recoverable_error(3);
+        assert_eq!(m.status, "unavailable");
+        assert!(!m.is_available());
+        let reset =
+            chrono::DateTime::parse_from_rfc3339(m.rate_limit_reset_at.as_ref().unwrap()).unwrap();
+        let secs = (reset.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_seconds();
+        assert!(
+            (60..=3600).contains(&secs),
+            "cooldown {secs}s must be minutes, not until midnight"
+        );
+        // The cooldown passing reinstates the model with no explicit reset.
+        m.rate_limit_reset_at =
+            Some((chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339());
+        assert!(m.is_available(), "auto-reset once the cooldown has passed");
+    }
+
+    /// A permanent failure (bad key, 402/403/404) retires the model for good:
+    /// no reset time, so it never auto-returns; the reason rides on the record.
+    #[test]
+    fn permanent_failure_never_auto_resets() {
+        let mut m = model("a");
+        m.mark_permanently_failed("invalid_key");
+        assert_eq!(m.status, "unavailable");
+        assert!(m.rate_limit_reset_at.is_none());
+        assert_eq!(m.disabled_reason.as_deref(), Some("invalid_key"));
+        assert!(!m.is_available());
+        // Nothing to expire even conceptually — the reset time does not exist.
+        assert!(!m.is_available());
+    }
+
+    /// Permanent bookings retire via book_failure and queue exactly one
+    /// ModelRetired alert; recoverable ones only cool down and never alert.
+    #[tokio::test]
+    async fn book_failure_routes_categories() {
+        let alerts: Arc<Mutex<Vec<RouterAlert>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut m = model("a");
+
+        book_failure(
+            &mut m,
+            &alerts,
+            &anyhow::anyhow!("provider error 401 Unauthorized: Invalid token"),
+            3,
+        )
+        .await;
+        assert_eq!(m.status, "unavailable");
+        assert!(m.rate_limit_reset_at.is_none());
+        assert_eq!(alerts.lock().await.len(), 1, "one retire alert");
+
+        // A second permanent failure on an already-retired model: no new alert.
+        book_failure(
+            &mut m,
+            &alerts,
+            &anyhow::anyhow!("provider error 401 Unauthorized: Invalid token"),
+            3,
+        )
+        .await;
+        assert_eq!(alerts.lock().await.len(), 1);
+
+        // Recoverable: cooldown, not retirement, and no alert.
+        let mut t = model("t");
+        book_failure(
+            &mut t,
+            &alerts,
+            &anyhow::anyhow!("request timed out after 30s"),
+            3,
+        )
+        .await;
+        assert_ne!(t.status, "unavailable", "first failure is below threshold");
+        book_failure(
+            &mut t,
+            &alerts,
+            &anyhow::anyhow!("request timed out after 30s"),
+            3,
+        )
+        .await;
+        book_failure(
+            &mut t,
+            &alerts,
+            &anyhow::anyhow!("request timed out after 30s"),
+            3,
+        )
+        .await;
+        assert_eq!(t.status, "unavailable");
+        assert!(t.rate_limit_reset_at.is_some(), "auto-expires later");
+        assert_eq!(alerts.lock().await.len(), 1, "still only the retire alert");
+    }
+
     /// Re-keying or re-pointing a model is the operator fixing it, so its
     /// health state starts clean — but the lifetime totals still carry.
     #[tokio::test]
@@ -2101,8 +2493,8 @@ mod reload_tests {
             let mut g = router.lock().await;
             let a = g.find_mut("a").unwrap();
             a.mark_success(10, 5);
-            a.mark_error(3);
-            a.mark_error(3);
+            a.mark_recoverable_error(3);
+            a.mark_recoverable_error(3);
         }
 
         let mut fixed = model("a");
@@ -2393,10 +2785,16 @@ mod tts_pool_tests {
             (reset.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_seconds()
         };
         assert!(secs(&busy) <= 10, "concurrency bench was {}s", secs(&busy));
+        // The daily window is "until next UTC midnight, at least 1h" — in the
+        // last hour of the UTC day that clamps to exactly 3600s, and this
+        // measurement runs a moment later, so compare against the same window
+        // with a small tolerance instead of a raw 3600 floor.
+        let expected = crate::providers::types::secs_until_next_utc_midnight().max(3600);
         assert!(
-            secs(&spent) >= 3600,
-            "quota bench was only {}s",
-            secs(&spent)
+            secs(&spent) >= expected - 5,
+            "quota bench was only {}s (expected ≥ {})",
+            secs(&spent),
+            expected
         );
     }
 
@@ -2413,7 +2811,97 @@ mod tts_pool_tests {
             ),
             3,
         );
-        assert_eq!(m.consecutive_errors, 1);
+        // A bad key cannot recover, so the model retires permanently instead
+        // of counting toward the recoverable-error threshold.
+        assert_eq!(
+            m.consecutive_errors, 0,
+            "permanent retirement clears the counter"
+        );
+        assert_eq!(m.status, "unavailable");
+        assert!(m.rate_limit_reset_at.is_none(), "never auto-resets");
+        assert_eq!(m.disabled_reason.as_deref(), Some("invalid_key"));
         assert_ne!(m.status, "rate_limited");
+    }
+}
+
+#[cfg(test)]
+mod stt_pool_tests {
+    use super::*;
+    use crate::providers::types::ModelRecord;
+
+    fn transcriber(name: &str, role: &str) -> ModelRecord {
+        with_id(name, role, "whisper-large-v3-turbo")
+    }
+
+    fn with_id(name: &str, role: &str, model_id: &str) -> ModelRecord {
+        ModelRecord {
+            name: name.to_string(),
+            provider: "groq".into(),
+            model_id: model_id.into(),
+            api_key: "gsk-test".into(),
+            base_url: None,
+            timeout_secs: None,
+            priority: 1,
+            max_tokens: 0,
+            enabled: true,
+            disabled_reason: None,
+            role: role.to_string(),
+            voice: None,
+            thinking_mode: None,
+            no_reasoning: false,
+            status: "available".into(),
+            rate_limit_reset_at: None,
+            consecutive_errors: 0,
+            consecutive_rate_limits: 0,
+            total_calls: 0,
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            rl_snapshot: Default::default(),
+        }
+    }
+
+    // Same invariant as the TTS pool: a transcriber has no `/chat/completions`
+    // route, so a chat call that landed on it would bank a cooldown on a key
+    // that is perfectly healthy for STT.
+    #[test]
+    fn stt_models_are_kept_out_of_the_general_chat_pool() {
+        let state = RouterState::new(vec![
+            transcriber("whisper-untagged", ""),
+            transcriber("whisper-tagged", STT_ROLE),
+            with_id("chat", "", "llama-3.3-70b-versatile"),
+        ]);
+        let general: Vec<&str> = state
+            .general_pool()
+            .into_iter()
+            .map(|i| state.models[i].name.as_str())
+            .collect();
+        assert_eq!(general, vec!["chat"]);
+    }
+
+    // A `role = "stt"` row must be probed like speech (identity endpoint) —
+    // the chat-shaped ping would report every healthy whisper key as unhealthy
+    // and Homeostasis would park it.
+    #[test]
+    fn stt_role_counts_as_speech_for_probing_and_sweeps() {
+        assert!(is_speech_model(&transcriber("tagged", STT_ROLE)));
+    }
+
+    #[test]
+    fn tagged_transcribers_form_the_stt_pool() {
+        let state = RouterState::new(vec![
+            transcriber("stt-a", STT_ROLE),
+            transcriber("stt-b", STT_ROLE),
+            transcriber("speaker", TTS_ROLE),
+        ]);
+        let pool: Vec<&str> = state
+            .pool_indices(STT_ROLE)
+            .into_iter()
+            .map(|i| state.models[i].name.as_str())
+            .collect();
+        assert_eq!(
+            pool,
+            vec!["stt-a", "stt-b"],
+            "TTS rows stay out of the STT pool"
+        );
     }
 }

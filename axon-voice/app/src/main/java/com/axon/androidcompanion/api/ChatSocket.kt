@@ -28,6 +28,11 @@ class ChatSocket(
     interface Listener {
         fun onWsConnected() {}
         fun onWsDisconnected() {}
+
+        /** The server rejected the upgrade (401/403) — a wrong or stale master
+         *  key, not a network problem. Retrying can only trip the server's
+         *  auth throttle, so [ChatSocket] stops until reopened. */
+        fun onWsAuthFailed() {}
         fun onWsEvent(ev: JSONObject)
     }
 
@@ -75,7 +80,19 @@ class ChatSocket(
         // half-open one can't keep accepting sends that go nowhere.
         ws?.cancel()
         connected = false
-        val req = Request.Builder().url(prefs.wsUrl()).build()
+        // The key rides in the WebSocket subprotocol, not the URL — the server
+        // validates `axon-ws.<key>` and echoes it on the 101. OkHttp can't put
+        // an Authorization header on an upgrade, and the server no longer reads
+        // `?api_key=`, so this is the only accepted path.
+        val req = runCatching {
+            Request.Builder()
+                .url(prefs.wsUrl())
+                .header("Sec-WebSocket-Protocol", "axon-ws.${prefs.masterKey}")
+                .build()
+        }.getOrNull() ?: run {
+            listener.onWsAuthFailed()
+            return
+        }
         ws = http.newWebSocket(req, object : WebSocketListener() {
 
             /** One drop report per socket: [onClosing] completes the handshake,
@@ -116,8 +133,21 @@ class ChatSocket(
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = dropped()
 
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) =
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (gen.get() != myGen) return
+                // A 401/403 is a bad key, not an outage. Reconnecting forever
+                // would just earn a server-side auth penalty (10 free failures,
+                // then escalating blocks), so surface it and stay closed.
+                if (response?.code == 401 || response?.code == 403) {
+                    reported.set(true)
+                    wantOpen = false
+                    connected = false
+                    listener.onWsDisconnected()
+                    listener.onWsAuthFailed()
+                    return
+                }
                 dropped()
+            }
 
             private fun dropped() {
                 if (!reported.compareAndSet(false, true)) return
