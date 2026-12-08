@@ -4661,7 +4661,7 @@ onUnmounted(() => {
   padding: 28px;
   gap: 14px;
   text-align: center;
-  background: radial-gradient(circle, rgb(190 215 192 / 17%) 1px, transparent 1.4px) center / 22px 22px;
+  background: var(--page-dots);
 }
 
 .empty-icon {

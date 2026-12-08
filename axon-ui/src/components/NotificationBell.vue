@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, computed } from 'vue'
 import Modal from './Modal.vue'
 import { confirmDialog } from '../lib/confirm.js'
 import {
@@ -10,37 +10,14 @@ import {
   clearAllNotifications,
 } from '../lib/notifications.js'
 
-const open = ref(false)
 const activeNotification = ref(null)
-const rootEl = ref(null)
+const panel = ref(null)
 
 const unreadCount = computed(() => notifications.value.filter((n) => !n.read).length)
 const badgeLabel = computed(() => (unreadCount.value > 99 ? '99+' : String(unreadCount.value)))
 
-function toggleOpen() {
-  open.value = !open.value
-}
-
-function onOutsideClick(e) {
-  if (open.value && rootEl.value && !rootEl.value.contains(e.target)) {
-    open.value = false
-  }
-}
-
-function onKeydown(e) {
-  if (e.key === 'Escape') open.value = false
-}
-
-onMounted(() => {
-  window.addEventListener('click', onOutsideClick, true)
-  window.addEventListener('keydown', onKeydown)
-})
-onUnmounted(() => {
-  window.removeEventListener('click', onOutsideClick, true)
-  window.removeEventListener('keydown', onKeydown)
-})
-
 function openNotification(n) {
+  panel.value.hidePopover()
   activeNotification.value = n
   markRead(n.key)
 }
@@ -55,6 +32,7 @@ function removeOne(e, key) {
 }
 
 async function clearAll() {
+  panel.value.hidePopover()
   const ok = await confirmDialog('This will permanently delete all notifications.', {
     title: 'Clear notifications',
     confirmText: 'Clear all',
@@ -82,15 +60,13 @@ function fullTime(ts) {
 </script>
 
 <template>
-  <div
-    ref="rootEl"
-    class="notif-bell"
-  >
+  <div class="notif-bell">
     <button
       class="shell-icon-btn notif-trigger"
       type="button"
       title="Notifications"
-      @click="toggleOpen"
+      popovertarget="notification-panel"
+      aria-label="Notifications"
     >
       <svg
         viewBox="0 0 24 24"
@@ -118,85 +94,86 @@ function fullTime(ts) {
       >{{ badgeLabel }}</span>
     </button>
 
-    <Transition name="notif-pop">
-      <div
-        v-if="open"
-        class="notif-panel"
-        role="menu"
-      >
-        <div class="notif-panel-header">
-          <span class="notif-panel-title">Notifications</span>
-          <div class="notif-panel-actions">
-            <button
-              class="notif-link-btn"
-              type="button"
-              :disabled="unreadCount === 0"
-              @click="markAllRead"
-            >
-              Mark all read
-            </button>
-            <button
-              class="notif-link-btn notif-link-danger"
-              type="button"
-              :disabled="notifications.length === 0"
-              @click="clearAll"
-            >
-              Clear
-            </button>
-          </div>
-        </div>
-
-        <div
-          v-if="notifications.length === 0"
-          class="notif-empty"
-        >
-          No notifications yet.
-        </div>
-
-        <div
-          v-else
-          class="notif-list"
-        >
-          <div
-            v-for="n in notifications"
-            :key="n.key"
-            class="notif-row"
-            :class="{ unread: !n.read, error: !n.ok }"
-            @click="openNotification(n)"
+    <div
+      id="notification-panel"
+      ref="panel"
+      popover="auto"
+      class="notif-panel"
+      role="region"
+      aria-label="Notifications"
+    >
+      <div class="notif-panel-header">
+        <span class="notif-panel-title">Notifications</span>
+        <div class="notif-panel-actions">
+          <button
+            class="notif-link-btn"
+            type="button"
+            :disabled="unreadCount === 0"
+            @click="markAllRead"
           >
-            <span
-              class="notif-dot"
-              aria-hidden="true"
-            />
-            <div class="notif-row-body">
-              <p class="notif-row-msg">
-                {{ n.msg }}
-              </p>
-              <span class="notif-row-time">{{ timeAgo(n.ts) }}</span>
-            </div>
-            <button
-              class="notif-row-delete"
-              type="button"
-              title="Delete"
-              @click="removeOne($event, n.key)"
-            >
-              <svg
-                viewBox="0 0 24 24"
-                aria-hidden="true"
-              >
-                <path
-                  d="M18 6 6 18M6 6l12 12"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  stroke-linecap="round"
-                />
-              </svg>
-            </button>
-          </div>
+            Mark all read
+          </button>
+          <button
+            class="notif-link-btn notif-link-danger"
+            type="button"
+            :disabled="notifications.length === 0"
+            @click="clearAll"
+          >
+            Clear
+          </button>
         </div>
       </div>
-    </Transition>
+
+      <div
+        v-if="notifications.length === 0"
+        class="notif-empty"
+      >
+        No notifications yet.
+      </div>
+
+      <div
+        v-else
+        class="notif-list"
+      >
+        <div
+          v-for="n in notifications"
+          :key="n.key"
+          class="notif-row"
+          :class="{ unread: !n.read, error: !n.ok }"
+          @click="openNotification(n)"
+        >
+          <span
+            class="notif-dot"
+            aria-hidden="true"
+          />
+          <div class="notif-row-body">
+            <p class="notif-row-msg">
+              {{ n.msg }}
+            </p>
+            <span class="notif-row-time">{{ timeAgo(n.ts) }}</span>
+          </div>
+          <button
+            class="notif-row-delete"
+            type="button"
+            title="Delete"
+            @click="removeOne($event, n.key)"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+            >
+              <path
+                d="M18 6 6 18M6 6l12 12"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+              />
+            </svg>
+          </button>
+        </div>
+      </div>
+    </div>
 
     <Modal
       :model-value="!!activeNotification"
@@ -220,11 +197,8 @@ function fullTime(ts) {
 </template>
 
 <style scoped>
-.notif-bell {
-  position: relative;
-}
-
 .notif-trigger {
+  anchor-name: --notification-bell;
   position: relative;
 }
 
@@ -245,21 +219,32 @@ function fullTime(ts) {
 }
 
 .notif-panel {
-  position: absolute;
-  top: calc(100% + 10px);
-  right: 0;
+  position: fixed;
+  position-anchor: --notification-bell;
+  inset: auto;
+  top: calc(58px + env(safe-area-inset-top));
+  right: 12px;
+  top: calc(anchor(bottom) + 10px);
+  right: clamp(12px, anchor(right), calc(100vw - min(340px, 100vw - 24px) - 12px));
+  margin: 0;
+  padding: 0;
   width: 340px;
-  max-width: calc(100vw - 32px);
+  max-width: calc(100vw - 24px);
+  max-height: calc(100dvh - 80px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  color: var(--text);
   background: var(--glass-bg);
   backdrop-filter: var(--glass-filter);
   -webkit-backdrop-filter: var(--glass-filter);
   border: 1px solid var(--glass-border);
   border-radius: var(--r-lg);
   box-shadow: var(--glass-highlight), var(--shadow-lg);
-  z-index: 1000;
+  overflow: hidden;
+}
+
+.notif-panel:popover-open {
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  animation: notif-pop 0.15s var(--ease-out);
 }
 
 .notif-panel-header {
@@ -428,14 +413,10 @@ function fullTime(ts) {
   color: var(--red);
 }
 
-.notif-pop-enter-active,
-.notif-pop-leave-active {
-  transition: opacity 0.15s var(--ease-out), transform 0.15s var(--ease-out);
-}
-
-.notif-pop-enter-from,
-.notif-pop-leave-to {
-  opacity: 0;
-  transform: translateY(-6px);
+@keyframes notif-pop {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
 }
 </style>

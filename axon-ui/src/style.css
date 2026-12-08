@@ -61,6 +61,7 @@
 :root {
     color-scheme: dark;
     --canvas-bg: #18382f;
+    --page-dots: radial-gradient(circle, rgb(190 215 192 / 17%) 1px, transparent 1.4px) center / 22px 22px;
     --bg: var(--canvas-bg);
     --header-bg: #102820;
     --bg-card: #213f34;
@@ -262,6 +263,7 @@ textarea {
     display: flex;
     flex-direction: column;
     padding: 0;
+    background: var(--page-dots), linear-gradient(to bottom, var(--header-bg), var(--bg) 10rem);
 }
 
 /* ── Mobile topbar (hidden on desktop) ────────────────────────────────────── */
@@ -626,10 +628,6 @@ textarea {
 .page-flush {
     padding: 0;
     overflow: hidden;
-}
-
-.page:not(.page-flush) {
-    background: linear-gradient(to bottom, var(--header-bg), transparent 10rem);
 }
 
 .page > * {
@@ -2049,7 +2047,7 @@ label {
     padding: clamp(16px, 4vw, 64px);
     display: grid;
     overflow-y: auto;
-    background: var(--surface);
+    background: var(--page-dots) var(--surface);
 }
 
 .login-spread {
