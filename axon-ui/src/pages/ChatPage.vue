@@ -30,11 +30,6 @@ const inputEl = ref(null)
 // <img> tags for /api images render as data-axon-src (see markdown.js);
 // hydrate them with authenticated blob URLs after each DOM update.
 watch(messages, () => hydrateSecureImages(messagesEl.value), { flush: 'post', deep: true })
-const starterPrompts = [
-  { title: 'Check my connections', topic: 'Services', text: 'Summarize my connected services and tell me what is missing.' },
-  { title: 'Design a lead workflow', topic: 'Workflows', text: 'Help me design a workflow for inbound lead qualification.' },
-  { title: 'Review model routing', topic: 'Models', text: 'Review my model setup and suggest a cleaner routing strategy.' },
-]
 
 // Current in-flight agent response
 let currentRunId = null
@@ -206,13 +201,12 @@ async function loadConversations() {
   }
 }
 
-// Convenience autofocus (on mount, new chat, run finish) is desktop-only:
-// on touch devices a programmatic focus pops the on-screen keyboard
-// uninvited — native chat apps never open the keyboard on their own.
-const AUTOFOCUS_OK = !window.matchMedia('(pointer: coarse)').matches
 function focusComposer() {
-  if (AUTOFOCUS_OK) inputEl.value?.focus()
+  if (!historyOpen.value && !handsFreeActive.value && !tuningOpen.value && !showEnrollWake.value) {
+    inputEl.value?.focus({ preventScroll: true })
+  }
 }
+defineExpose({ focusComposer })
 
 function newChat() {
   cancelVoiceInput()
@@ -224,11 +218,12 @@ function newChat() {
   disabled.value = false
   historyOpen.value = false
   voiceModeActive.value = false
-  nextTick(() => focusComposer())
+  nextTick(focusComposer)
 }
 
 async function openConversation(id) {
   historyOpen.value = false
+  nextTick(focusComposer)
   if (id === currentSessionId.value) return
   if (disabled.value) return
   voiceModeActive.value = false
@@ -505,14 +500,6 @@ function adjustInputHeight() {
   if (!inputEl.value) return
   inputEl.value.style.height = 'auto'
   inputEl.value.style.height = `${Math.min(inputEl.value.scrollHeight, 160)}px`
-}
-
-function useStarterPrompt(prompt) {
-  input.value = prompt
-  nextTick(() => {
-    adjustInputHeight()
-    inputEl.value?.focus()
-  })
 }
 
 async function send() {
@@ -955,7 +942,7 @@ function resumeHandsFree() {
   if (handsFreePhase.value === 'speaking' && bargeOn() && !handsFreePaused.value && !bargeCapture) startBargeMonitor()
 }
 
-// The overlay's close button: bail out of hands-free back to the normal chat
+// Dismiss hands-free and return to the normal chat
 // view without turning "Hey Axon" off — cancels whatever turn is in flight
 // (recording, the agent run, or the read-aloud) the same way the equivalent
 // manual control would.
@@ -1836,6 +1823,14 @@ function onWindowKeydown(e) {
     historyOpen.value = false
     return
   }
+  if (handsFreeActive.value && !inputEl.value?.closest('.page:not(.active)')) {
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      dismissHandsFree()
+      nextTick(focusComposer)
+    }
+    return
+  }
   // Escape discards an in-progress recording before it ever reaches the
   // transcriber; checked before the run-stop branch so recording wins.
   if (e.key === 'Escape' && recState.value !== 'idle') {
@@ -1888,7 +1883,6 @@ onMounted(async () => {
   await loadConversations()
 
   nextTick(() => {
-    focusComposer()
     adjustInputHeight()
     scrollBottom()
   })
@@ -1929,7 +1923,7 @@ watch(input, () => nextTick(adjustInputHeight))
 watch(disabled, (newVal) => {
   if (!newVal) {
     setTimeout(() => {
-      focusComposer()
+      if (!window.matchMedia('(pointer: coarse)').matches) focusComposer()
       adjustInputHeight()
     }, 10)
   }
@@ -2167,31 +2161,9 @@ watch(disabled, (newVal) => {
       <div
         v-if="handsFreeActive"
         class="handsfree-overlay"
-        title="Tap the orb to pause; tap outside to close"
+        title="Tap outside the orb or press Escape to close"
         @click="dismissHandsFree"
       >
-        <button
-          class="handsfree-close"
-          type="button"
-          title="Close (keeps “Hey Axon” listening)"
-          @click.stop="dismissHandsFree"
-        >
-          <svg
-            width="18"
-            height="18"
-            viewBox="0 0 24 24"
-            fill="none"
-            xmlns="http://www.w3.org/2000/svg"
-            aria-hidden="true"
-          >
-            <path
-              d="M18 6 6 18M6 6l12 12"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-            />
-          </svg>
-        </button>
         <VoiceOrb
           :phase="handsFreePhase"
           :analyser="orbAnalyser"
@@ -2206,161 +2178,132 @@ watch(disabled, (newVal) => {
       </div>
 
       <div
+        v-if="messages.length"
         ref="messagesEl"
         class="chat-messages"
         @click="onSecureLinkClick"
       >
-        <div
-          v-if="messages.length === 0"
-          class="chat-welcome"
+        <template
+          v-for="(msg, idx) in messages"
+          :key="idx"
         >
-          <div class="conversation-cover">
-            <div class="cover-copy">
-              <h1>What are we working on?</h1>
-              <p>Ask Axon a question or start with one of these tasks.</p>
-            </div>
-          </div>
           <div
-            class="chat-starter-grid"
-            aria-label="Suggested prompts"
+            v-if="msg.role === 'trace'"
+            v-show="msg.trace.length > 0"
+            class="tool-trace"
           >
             <button
-              v-for="prompt in starterPrompts"
-              :key="prompt.topic"
+              class="trace-toggle"
               type="button"
-              class="chat-starter-btn"
-              :title="prompt.text"
-              @click="useStarterPrompt(prompt.text)"
+              @click="msg.collapsed = !msg.collapsed"
             >
-              <span class="starter-topic">{{ prompt.topic }}</span>
-              <span class="starter-title">{{ prompt.title }}</span>
+              <span
+                class="trace-chevron"
+                :class="{ open: !msg.collapsed }"
+              >▸</span>
+              Reasoning · {{ msg.trace.length }} step{{ msg.trace.length === 1 ? '' : 's' }}
             </button>
-          </div>
-        </div>
-
-        <template v-else>
-          <template
-            v-for="(msg, idx) in messages"
-            :key="idx"
-          >
             <div
-              v-if="msg.role === 'trace'"
-              v-show="msg.trace.length > 0"
-              class="tool-trace"
+              v-show="!msg.collapsed"
+              class="trace-items"
+            >
+              <div
+                v-for="(item, i) in msg.trace"
+                :key="i"
+                class="tool-trace-item"
+              >
+                <span :style="{ color: item.color }">{{ item.text }}</span>
+              </div>
+            </div>
+          </div>
+
+          <div
+            v-else-if="msg.role === 'user'"
+            class="chat-msg user"
+            :class="{ 'no-anim': msg.noAnim }"
+          >
+            <div class="chat-bubble">
+              {{ msg.text }}
+            </div>
+          </div>
+
+          <div
+            v-else-if="msg.role === 'agent'"
+            class="chat-msg agent"
+            :class="{ 'no-anim': msg.noAnim }"
+          >
+            <div class="chat-bubble">
+              <span
+                v-if="msg.thinking"
+                class="thinking-indicator"
+              >{{ msg.status || 'Thinking...' }}</span>
+              <span
+                class="chat-markdown"
+                v-html="renderMarkdown(msg.text)"
+              />
+            </div>
+            <div
+              v-if="msg.meta || (canSpeak && msg.text && !msg.thinking)"
+              class="chat-meta"
             >
               <button
-                class="trace-toggle"
+                v-if="canSpeak && msg.text && !msg.thinking"
+                class="msg-speak"
+                :class="{ speaking: speakingIdx === idx }"
                 type="button"
-                @click="msg.collapsed = !msg.collapsed"
+                :title="speakingIdx === idx ? 'Stop reading' : 'Read aloud'"
+                @click="toggleSpeak(idx)"
               >
-                <span
-                  class="trace-chevron"
-                  :class="{ open: !msg.collapsed }"
-                >▸</span>
-                Reasoning · {{ msg.trace.length }} step{{ msg.trace.length === 1 ? '' : 's' }}
+                <svg
+                  v-if="speakingIdx !== idx"
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  xmlns="http://www.w3.org/2000/svg"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="M11 5 6 9H3v6h3l5 4V5Z"
+                    stroke="currentColor"
+                    stroke-width="1.8"
+                    stroke-linejoin="round"
+                  />
+                  <path
+                    d="M15.5 8.5a5 5 0 0 1 0 7"
+                    stroke="currentColor"
+                    stroke-width="1.8"
+                    stroke-linecap="round"
+                  />
+                  <path
+                    d="M18.5 6a9 9 0 0 1 0 12"
+                    stroke="currentColor"
+                    stroke-width="1.8"
+                    stroke-linecap="round"
+                  />
+                </svg>
+                <svg
+                  v-else
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  xmlns="http://www.w3.org/2000/svg"
+                  aria-hidden="true"
+                >
+                  <rect
+                    x="6"
+                    y="6"
+                    width="12"
+                    height="12"
+                    rx="2"
+                    fill="currentColor"
+                  />
+                </svg>
               </button>
-              <div
-                v-show="!msg.collapsed"
-                class="trace-items"
-              >
-                <div
-                  v-for="(item, i) in msg.trace"
-                  :key="i"
-                  class="tool-trace-item"
-                >
-                  <span :style="{ color: item.color }">{{ item.text }}</span>
-                </div>
-              </div>
+              <span v-if="msg.meta">{{ msg.meta }}</span>
             </div>
-
-            <div
-              v-else-if="msg.role === 'user'"
-              class="chat-msg user"
-              :class="{ 'no-anim': msg.noAnim }"
-            >
-              <div class="chat-bubble">
-                {{ msg.text }}
-              </div>
-            </div>
-
-            <div
-              v-else-if="msg.role === 'agent'"
-              class="chat-msg agent"
-              :class="{ 'no-anim': msg.noAnim }"
-            >
-              <div class="chat-bubble">
-                <span
-                  v-if="msg.thinking"
-                  class="thinking-indicator"
-                >{{ msg.status || 'Thinking...' }}</span>
-                <span
-                  class="chat-markdown"
-                  v-html="renderMarkdown(msg.text)"
-                />
-              </div>
-              <div
-                v-if="msg.meta || (canSpeak && msg.text && !msg.thinking)"
-                class="chat-meta"
-              >
-                <button
-                  v-if="canSpeak && msg.text && !msg.thinking"
-                  class="msg-speak"
-                  :class="{ speaking: speakingIdx === idx }"
-                  type="button"
-                  :title="speakingIdx === idx ? 'Stop reading' : 'Read aloud'"
-                  @click="toggleSpeak(idx)"
-                >
-                  <svg
-                    v-if="speakingIdx !== idx"
-                    width="14"
-                    height="14"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    xmlns="http://www.w3.org/2000/svg"
-                    aria-hidden="true"
-                  >
-                    <path
-                      d="M11 5 6 9H3v6h3l5 4V5Z"
-                      stroke="currentColor"
-                      stroke-width="1.8"
-                      stroke-linejoin="round"
-                    />
-                    <path
-                      d="M15.5 8.5a5 5 0 0 1 0 7"
-                      stroke="currentColor"
-                      stroke-width="1.8"
-                      stroke-linecap="round"
-                    />
-                    <path
-                      d="M18.5 6a9 9 0 0 1 0 12"
-                      stroke="currentColor"
-                      stroke-width="1.8"
-                      stroke-linecap="round"
-                    />
-                  </svg>
-                  <svg
-                    v-else
-                    width="14"
-                    height="14"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    xmlns="http://www.w3.org/2000/svg"
-                    aria-hidden="true"
-                  >
-                    <rect
-                      x="6"
-                      y="6"
-                      width="12"
-                      height="12"
-                      rx="2"
-                      fill="currentColor"
-                    />
-                  </svg>
-                </button>
-                <span v-if="msg.meta">{{ msg.meta }}</span>
-              </div>
-            </div>
-          </template>
+          </div>
         </template>
       </div>
 
@@ -2578,7 +2521,7 @@ watch(disabled, (newVal) => {
           </button>
         </div>
         <div
-          v-if="recState === 'idle'"
+          v-if="messages.length && recState === 'idle'"
           class="chat-hints"
         >
           <span class="hint">Enter to send</span>
@@ -3041,28 +2984,6 @@ watch(disabled, (newVal) => {
   gap: 20px;
   background: color-mix(in srgb, var(--bg) 92%, transparent);
   backdrop-filter: blur(6px);
-}
-
-.handsfree-close {
-  position: absolute;
-  top: 16px;
-  right: 16px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 36px;
-  height: 36px;
-  border: 1px solid color-mix(in srgb, var(--text) 18%, transparent);
-  border-radius: var(--r-md);
-  background: transparent;
-  color: var(--text);
-  cursor: pointer;
-  transition: color 0.15s var(--ease-out), border-color 0.15s var(--ease-out);
-}
-
-.handsfree-close:hover {
-  color: var(--accent);
-  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
 }
 
 .handsfree-status {

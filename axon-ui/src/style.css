@@ -1696,87 +1696,8 @@ label {
 }
 
 /* ── Welcome screen ───────────────────────────────────────────────────────── */
-.chat-welcome {
-    width: 100%;
-    max-width: 790px;
-    margin: auto;
-    padding: 12px 0;
-}
-
-.conversation-cover {
-    position: relative;
-    isolation: isolate;
-    overflow: hidden;
-    display: flex;
-    align-items: flex-end;
-    min-height: clamp(190px, 27vh, 310px);
-    border-radius: 16px;
-    padding: clamp(20px, 3.5vw, 48px);
-    background: #10392c;
-    color: #f4f8e9;
-}
-
-.conversation-cover::before {
-    position: absolute;
-    content: "";
-    inset: 0;
-    z-index: -1;
-    background: linear-gradient(90deg, #10392c 6%, rgb(16 57 44 / 93%) 33%, transparent 76%),
-        url('./assets/neuron-plate.webp') right 47% / 87% auto no-repeat;
-}
-
-.cover-copy { width: 56%; }
-
-.cover-copy h1 {
-    max-width: 11ch;
-    font-size: clamp(2.2rem, 4vw, 4rem);
-    font-weight: 500;
-    letter-spacing: -.065em;
-    line-height: 1.01;
-    text-wrap: balance;
-}
-
-.cover-copy p {
-    max-width: 32ch;
-    margin-top: 16px;
-    color: #d7e6d6;
-    font-size: .92rem;
-    line-height: 1.5;
-}
-
-.chat-starter-grid {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    margin-top: 12px;
-    gap: 8px;
-}
-
-.chat-starter-btn {
-    padding: 16px;
-    display: grid;
-    align-content: start;
-    gap: 5px;
-    border-radius: var(--r-md);
-    border: 1px solid var(--border);
-    background: var(--bg-card);
-    color: var(--text);
-    text-align: left;
-    cursor: pointer;
-}
-
-.chat-starter-btn:hover { border-color: var(--accent); background: var(--accentDim); }
-.starter-topic { color: var(--muted); font-size: .74rem; }
-.starter-title { font-size: .93rem; line-height: 1.3; font-weight: 600; }
-
-@media (min-width: 768px) and (min-height: 680px) {
-    .chat-layout:has(.chat-welcome) { justify-content: center; }
-    .chat-layout:has(.chat-welcome) .chat-messages { flex: 0 1 auto; margin: 0 auto; padding-bottom: 8px; }
-    .chat-layout:has(.chat-welcome) .chat-input-area { padding-bottom: 0; }
-}
-
-@media (min-width: 768px) and (max-width: 1079px) and (min-height: 680px) {
-    .chat-layout:has(.chat-welcome) .chat-mobile-bar { margin-bottom: auto; }
-    .chat-layout:has(.chat-welcome) .chat-input-area { margin-bottom: auto; }
+.chat-layout:not(:has(.chat-messages)) .chat-input-area {
+    margin-block: auto;
 }
 
 /* ── Chat bubbles ─────────────────────────────────────────────────────────── */
@@ -2303,10 +2224,6 @@ body:has(#page-workflows.active) .ss-dropdown,
         padding: 0;
     }
 
-    .chat-welcome {
-        padding: 24px 4px;
-    }
-
     .shell-topbar-left, .shell-topbar-right { gap: 7px; }
     .shell-page-heading-row { gap: 7px; }
     .shell-section, .breadcrumb-divider { display: none; }
@@ -2314,13 +2231,6 @@ body:has(#page-workflows.active) .ss-dropdown,
     .shell-topbar-left { flex-shrink: 0; }
     .shell-topbar-right { min-width: 0; }
     .shell-topbar .search-field { flex: 1 1 0; min-width: 0; }
-    .cover-copy { width: 68%; }
-    .cover-copy p { font-size: .85rem; }
-    .chat-starter-grid { grid-template-columns: 1fr; gap: 5px; }
-    .chat-starter-btn { display: flex; align-items: baseline; padding: 11px 13px; }
-    .starter-topic { min-width: 64px; }
-    .conversation-cover { min-height: 175px; }
-
     .chat-messages {
         gap: 18px;
     }
@@ -2478,12 +2388,12 @@ textarea {
         padding-bottom: calc(var(--tabbar-h) + env(safe-area-inset-bottom));
     }
 
-    /* Keyboard open: hide the bar and hand the space back. */
-    .app-shell:has(input:focus, textarea:focus, select:focus) .mobile-tabbar {
+    /* Keep navigation reachable when an empty chat composer receives autofocus. */
+    .app-shell:has(input:focus, textarea:focus:not(.chat-textarea:placeholder-shown), select:focus) .mobile-tabbar {
         display: none;
     }
 
-    .app-shell:has(input:focus, textarea:focus, select:focus) .main {
+    .app-shell:has(input:focus, textarea:focus:not(.chat-textarea:placeholder-shown), select:focus) .main {
         padding-bottom: 0;
     }
 

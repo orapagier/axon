@@ -103,6 +103,10 @@ const NAV = [
 ]
 
 const activePage = ref('chat')
+const chatPage = ref(null)
+function setChatPage(instance) {
+  chatPage.value = instance
+}
 // Chat stays mounted once visited so navigating away doesn't wipe the
 // conversation. Other pages unmount so their polling timers stop.
 const KEEP_MOUNTED = new Set(['chat'])
@@ -146,6 +150,7 @@ function navigate(id) {
   activePage.value = id
   visitedPages.value.add(id)
   if (sidebarOpen.value) closeDrawer()
+  if (id === 'chat') nextTick(() => chatPage.value?.focusComposer())
 }
 
 function toggleSidebar() {
@@ -520,6 +525,7 @@ async function logout() {
           <component
             :is="PAGES[item.id]"
             v-if="activePage === item.id || (KEEP_MOUNTED.has(item.id) && visitedPages.has(item.id))"
+            :ref="item.id === 'chat' ? setChatPage : undefined"
             @open-chat="navigate('chat')"
           />
         </section>

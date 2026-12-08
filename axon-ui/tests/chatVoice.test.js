@@ -133,14 +133,15 @@ it.each([false, true])('reveals dictation and streaming replies, with wake enabl
   expect(stopTrack).toHaveBeenCalledTimes(enabled ? 0 : 1)
 })
 
-it('dismisses in-flight wake transcription without sending its late response', async () => {
+it.each(['backdrop', 'Escape'])('dismisses in-flight wake transcription via %s without sending its late response', async via => {
   let resolve
   postForm.mockImplementation(() => new Promise(r => { resolve = r }))
   await enableWake()
   detect()
   await speakThenPause()
   const signal = postForm.mock.calls[0][2]
-  await wrapper.get('.handsfree-close').trigger('click')
+  if (via === 'backdrop') await wrapper.get('.handsfree-overlay').trigger('click')
+  else window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
   expect(signal.aborted).toBe(true)
   resolve({ text: 'late command' })
   await flushPromises()
