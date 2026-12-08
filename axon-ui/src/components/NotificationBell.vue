@@ -200,6 +200,19 @@ function fullTime(ts) {
 .notif-trigger {
   anchor-name: --notification-bell;
   position: relative;
+  display: flex;
+  width: 28px;
+  height: 28px;
+  min-height: 0;
+}
+
+@media (hover: none) {
+  /* Keep the compact bell easy to tap. */
+  .notif-trigger::before {
+    content: '';
+    position: absolute;
+    inset: -9px;
+  }
 }
 
 .notif-badge {
