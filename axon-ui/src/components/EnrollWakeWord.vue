@@ -1,10 +1,10 @@
 <script setup>
-import { ref } from 'vue'
+import { onUnmounted, ref, watch } from 'vue'
 import Modal from './Modal.vue'
 import { postForm } from '../lib/api.js'
 import { createTakeRecorder } from '../lib/wakeEnrollment.js'
 
-defineProps({
+const props = defineProps({
   modelValue: { type: Boolean, default: false },
 })
 const emit = defineEmits(['update:modelValue', 'enrolled'])
@@ -15,6 +15,7 @@ const MIN_TAKES = 3
 const phrase = ref('Hey Axon')
 const takes = ref([]) // Blob[], one WAV per take
 const recording = ref(false)
+const starting = ref(false)
 const level = ref(0)
 const building = ref(false)
 const built = ref(false)
@@ -22,12 +23,22 @@ const status = ref('')
 
 let recorder = null
 
+watch(() => props.modelValue, open => {
+  if (open && built.value) {
+    takes.value = []
+    status.value = ''
+    built.value = false
+  }
+})
+onUnmounted(stopRecorderIfAny)
+
 function stopRecorderIfAny() {
   if (recorder) {
     recorder.stop()
     recorder = null
   }
   recording.value = false
+  starting.value = false
   level.value = 0
 }
 
@@ -39,16 +50,23 @@ function onModalChange(open) {
 }
 
 async function startTake() {
-  if (recording.value || built.value || takes.value.length >= TAKE_COUNT) return
+  if (recorder || building.value || built.value || takes.value.length >= TAKE_COUNT) return
   status.value = ''
+  starting.value = true
+  const take = createTakeRecorder()
+  recorder = take
   try {
-    recorder = createTakeRecorder()
-    await recorder.start((rms) => {
+    await take.start((rms) => {
       level.value = rms
     })
-    recording.value = true
+    if (recorder === take) recording.value = true
   } catch (e) {
-    status.value = e?.message || 'Microphone unavailable'
+    if (recorder === take) {
+      stopRecorderIfAny()
+      status.value = e?.message || 'Microphone unavailable'
+    }
+  } finally {
+    if (recorder === take) starting.value = false
   }
 }
 
@@ -58,7 +76,8 @@ function stopTake() {
   recorder = null
   recording.value = false
   level.value = 0
-  takes.value.push(wav)
+  if (wav) takes.value.push(wav)
+  else status.value = 'No speech detected. Check the microphone and record this take again.'
 }
 
 function redoLastTake() {
@@ -109,7 +128,7 @@ function done() {
       type="text"
       class="premium-input"
       placeholder="Wake phrase"
-      :disabled="recording || built"
+      :disabled="starting || recording || building || built"
     >
 
     <div class="enroll-level">
@@ -127,7 +146,7 @@ function done() {
       <button
         class="btn btn-ghost"
         type="button"
-        :disabled="recording || built || !takes.length"
+        :disabled="starting || recording || building || built || !takes.length"
         @click="redoLastTake"
       >
         Re-record last take
@@ -136,7 +155,7 @@ function done() {
         v-if="!recording"
         class="btn btn-primary"
         type="button"
-        :disabled="built || takes.length >= TAKE_COUNT"
+        :disabled="starting || building || built || takes.length >= TAKE_COUNT"
         @click="startTake"
       >
         {{ takes.length ? 'Record next take' : 'Record' }}
@@ -155,7 +174,7 @@ function done() {
       v-if="!built"
       class="btn btn-primary enroll-build-btn"
       type="button"
-      :disabled="recording || building || takes.length < MIN_TAKES"
+      :disabled="starting || recording || building || takes.length < MIN_TAKES"
       @click="buildModel"
     >
       Build wake word

@@ -7,14 +7,9 @@ import { addNotification } from '../lib/notifications.js'
 import { confirmDialog } from '../lib/confirm.js'
 import { renderMarkdown } from '../lib/markdown.js'
 import { hydrateSecureImages, onSecureLinkClick } from '../lib/secureFile.js'
-import { createWakeWord, wakeWordSupported, FOLLOWUP_CAPTURE } from '../lib/wakeword.js'
-import {
-  prefetchPrompts,
-  playPrompt,
-  stopPrompt,
-  randomWakeAck,
-  WAKE_ACKS,
-} from '../lib/voiceprompts.js'
+import { createWakeWord, wakeWordSupported, WakeEnrollmentRequired, FOLLOWUP_CAPTURE } from '../lib/wakeword.js'
+import { openMicrophone } from '../lib/microphone.js'
+import { watchSpeech } from '../lib/speechCapture.js'
 import { buildTtsEnvelope, readLevel } from '../lib/audioLevel.js'
 import { loadVoiceTuning, saveVoiceTuning, VOICE_TUNING_RANGES, VOICE_TUNING_DEFAULTS } from '../lib/voiceTuning.js'
 import { probeLocal, synthLocal } from '../lib/ttsLocal.js'
@@ -27,15 +22,8 @@ import EnrollWakeWord from '../components/EnrollWakeWord.vue'
 const messages = ref([])
 const input = ref('')
 const disabled = ref(false)
-// TTS/STT (voice) mode: while a voice exchange is actively running —
-// recording, transcribing, streaming, or reading a reply aloud — voiceModeActive
-// is true. It drives toast suppression (see toastsSuppressed) so popups never
-// interrupt a spoken conversation. voiceConversation stays true once any voice
-// exchange has happened in the current session, keeping the live chat page clean
-// until the user opens the conversation from the sidebar, starts a new chat, or
-// types a text message.
+const emit = defineEmits(['open-chat'])
 const voiceModeActive = ref(false)
-const voiceConversation = ref(false)
 const messagesEl = ref(null)
 const inputEl = ref(null)
 // <img> tags for /api images render as data-axon-src (see markdown.js);
@@ -201,7 +189,6 @@ function abandonRun(bubbleText, metaText) {
   }
   speakReplyOnDone = false
   abortStreamingSpeech()
-  stopPrompt()
   collapseTrace()
   resetRunTrackers()
   disabled.value = false
@@ -227,6 +214,7 @@ function focusComposer() {
 }
 
 function newChat() {
+  cancelVoiceInput()
   currentSessionId.value = uuid()
   messages.value = []
   abandonedRuns.clear()
@@ -235,19 +223,15 @@ function newChat() {
   disabled.value = false
   historyOpen.value = false
   voiceModeActive.value = false
-  voiceConversation.value = false
   nextTick(() => focusComposer())
 }
 
 async function openConversation(id) {
   historyOpen.value = false
-  // Opening the current session is normally a no-op (it is already live), but a
-  // TTS/STT conversation is kept off the live page — clicking its sidebar entry
-  // must reload it from the server to reveal the clean transcript.
-  if (id === currentSessionId.value && !voiceConversation.value) return
+  if (id === currentSessionId.value) return
   if (disabled.value) return
   voiceModeActive.value = false
-  voiceConversation.value = false
+  cancelVoiceInput()
   currentSessionId.value = id
   resetRunTrackers()
   stopSpeaking()
@@ -453,15 +437,10 @@ function handleWsEvent(ev) {
         const dur = ev.total_duration_ms ? ` | ${ev.total_duration_ms}ms` : ''
         messages.value[agentIdx].meta = `${ev.iterations} iter | ${ev.total_tokens} tokens${dur}`
       }
-      // The reply owns the speaker from here. A wake ack whose on-demand
-      // synthesis is still in flight would otherwise land mid-reply and talk
-      // over it, so invalidate it — whether or not this reply is about to be
-      // read aloud (toggleSpeak's stopSpeaking only covers the speaking case).
-      stopPrompt()
       if (speakReplyOnDone) {
         speakReplyOnDone = false
         if (agentIdx >= 0 && canSpeak) {
-          const wantFollowup = wakeEnabled.value && wake?.running
+          const wantFollowup = handsFreeActive.value && wakeEnabled.value && wake?.running
           if (streamingSpeech && streamingSpeech.hasContent()) {
             // The reply was streamed sentence-by-sentence during generation;
             // just flush the tail and let it play out. followupEligible is set
@@ -484,7 +463,7 @@ function handleWsEvent(ev) {
       disabled.value = false
       // If nothing can be spoken there's no read-aloud to end the exchange;
       // popups can come back right away.
-      if (!canSpeak) voiceModeActive.value = false
+      if (!canSpeak || (!streamingSpeech && speakingIdx.value < 0 && followupTimer === null)) endHandsFree()
       // Reconcile the sidebar: a brand-new thread now has a backend title, and
       // the active thread bubbles to the top by updated_at.
       loadConversations()
@@ -502,7 +481,6 @@ function handleWsEvent(ev) {
       notifyBell(ev.message || 'Agent error', false)
       speakReplyOnDone = false
       abortStreamingSpeech()
-      stopPrompt()
       collapseTrace()
       resetRunTrackers()
       disabled.value = false
@@ -550,24 +528,15 @@ async function send() {
 // the composer, and the reply is read aloud when the run completes.
 async function sendMessage(msg, voice) {
   if (!msg || disabled.value) return
-  // A new turn takes over the speaker: retire any reply still being read aloud
-  // (the live voice-reply stream AND a manual read-aloud, which streams its own
-  // sentence queue) so its unspoken sentences can't keep playing into — or over
-  // — the new run.
-  abortStreamingSpeech()
-  abortReadAloud()
+  stopSpeaking()
+  if (!voice) endHandsFree()
   speakReplyOnDone = voice
   if (!currentSessionId.value) newChat()
 
-  // Voice turns (wake word + mic button) run in TTS/STT mode: popups are
-  // suppressed and the live page stays clean while the exchange is active.
-  if (voice) {
-    voiceModeActive.value = true
-    voiceConversation.value = true
-  } else {
-    // A typed message exits TTS/STT mode and reveals the transcript again.
-    voiceConversation.value = false
-    voiceModeActive.value = false
+  voiceModeActive.value = voice
+  if (voice && !handsFreeActive.value) {
+    historyOpen.value = false
+    emit('open-chat')
   }
 
   messages.value.push({ role: 'user', text: msg })
@@ -604,8 +573,6 @@ async function sendMessage(msg, voice) {
     agentIdx = -1
     disabled.value = false
     endHandsFree()
-    // The voice turn never made it out, so it isn't a voice conversation.
-    if (voice) voiceConversation.value = false
     if (voice) notifyBell(`Voice message not sent — not connected: "${msg}"`, false)
     else input.value = msg
     toast('Not connected to the agent yet — retry once the status shows Connected.', false)
@@ -640,7 +607,6 @@ function cancelRun() {
   speakReplyOnDone = false
   abortStreamingSpeech()
   abortReadAloud()
-  stopPrompt()
 }
 
 // Late token/done events after a stop are ignored because agentIdx is reset to
@@ -664,48 +630,28 @@ function onKeydown(e) {
 // the messaging gateways) and never routes through the composer — a typed
 // draft survives a voice message untouched. If a run is already streaming when
 // transcription lands, the text queues and sends the moment the run finishes.
-const recState = ref('idle') // 'idle' | 'recording' | 'transcribing'
+const recState = ref('idle') // 'idle' | 'starting' | 'recording' | 'transcribing'
+let chatClosed = false
 const recSeconds = ref(0)
 let mediaRecorder = null
-let recChunks = []
+let captureVersion = 0
+let transcription = null
 let recTimer = null
-let recCancelled = false
 let pendingVoiceText = null // transcript waiting out a streaming run
 // A voice-initiated run has its reply read aloud on 'done'; typed sends never
 // do. One run at a time (disabled gate), so a single flag is enough.
 let speakReplyOnDone = false
 
-// Browser echoCancellation is unreliable on the always-open wake mic, so the
-// spoken ack ("Yes?") and the read-aloud reply can still bleed into the
-// command capture and be transcribed — once sent, the agent would answer its
-// own voice (e.g. a transcribed "yes" → a reply to "yes"). The Android app
-// guards this with isSelfEcho; the web mirrors it as a transcript-level net:
-// a transcript whose every word is among the ack phrases or the last spoken
-// reply is dropped silently, never sent. Real commands ("what day is today")
-// always pass — their words aren't in the reference set.
-const SELF_ECHO_REF = new Set(
-  [...WAKE_ACKS]
-    .join(' ')
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter(Boolean)
-)
-let lastSpokenText = '' // set when a reply starts playing; cleared on stop
+let lastSpokenText = ''
 
-function isSelfEcho(text) {
-  const words = String(text || '')
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter(Boolean)
-  if (words.length === 0) return true
-  if (words.length > 12) return false
-  if (lastSpokenText) {
-    const replyWords = new Set(lastSpokenText.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean))
-    if (words.every((w) => SELF_ECHO_REF.has(w) || replyWords.has(w))) return true
-  } else {
-    if (words.every((w) => SELF_ECHO_REF.has(w))) return true
-  }
-  return false
+// A follow-up can pick up the end of a reply. Match whole words in order
+// and preserve short answers ("yes", "no") and non-Latin commands.
+function isReplyEcho(text, reference = lastSpokenText) {
+  const words = value => String(value).toLowerCase().match(/[\p{L}\p{M}\p{N}]+/gu) || []
+  const heard = words(text)
+  const reply = words(reference || '')
+  if (heard.length < 3) return false
+  return reply.some((_, i) => heard.every((word, j) => reply[i + j] === word))
 }
 
 // getUserMedia needs a secure context (https/localhost); hide the mic instead
@@ -731,73 +677,130 @@ function recorderMime() {
   )
 }
 
-async function startRecording(sharedStream = null) {
-  if (recState.value !== 'idle' || disabled.value) return
-  // While the wake word listener holds the mic, reuse its stream — a second
-  // getUserMedia on the same device can steal the mic on Android.
-  const shared = sharedStream || (wake?.running ? wake.stream : null)
-  let stream = shared
-  if (!stream) {
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true })
-    } catch {
-      toast('Microphone access was denied — allow it for this site and try again.', false)
-      return
-    }
-  }
-  const mime = recorderMime()
-  try {
-    mediaRecorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream)
-  } catch {
-    if (!shared) stream.getTracks().forEach((t) => t.stop())
-    toast('Audio recording is not supported in this browser.', false)
-    return
-  }
-  recChunks = []
-  recCancelled = false
-  mediaRecorder.ondataavailable = (e) => {
-    if (e.data && e.data.size > 0) recChunks.push(e.data)
-  }
-  mediaRecorder.onstop = () => {
-    if (!shared) stream.getTracks().forEach((t) => t.stop()) // wake owns its stream
-    wake?.cancelSilenceWatch()
+async function startRecording(mode = 'dictate') {
+  if (recState.value !== 'idle' || wakeState.value === 'starting' || disabled.value) return
+  const listener = wake?.running ? wake : null
+  if (mode !== 'dictate' && !listener) return
+  if (mode === 'dictate') stopSpeaking()
+  const version = ++captureVersion
+  recState.value = 'starting'
+  let stream
+  let context
+  let cancelWatch
+  const release = () => {
+    cancelWatch?.()
     clearInterval(recTimer)
-    const blob = new Blob(recChunks, { type: mediaRecorder.mimeType || 'audio/webm' })
-    recChunks = []
-    mediaRecorder = null
-    // A sub-kilobyte blob is a stray click, not speech — drop it silently.
-    if (recCancelled || blob.size < 1024) {
+    context?.close().catch(() => {})
+    if (!listener) stream?.getTracks().forEach(track => track.stop())
+  }
+  try {
+    // Unlock Web Audio in the button gesture, before the permission prompt.
+    // Dictation also supports a manual stop on browsers without a meter.
+    const Ctx = window.AudioContext || window.webkitAudioContext
+    if (!listener && Ctx) {
+      try {
+        context = new Ctx()
+        context.resume().catch(() => {})
+      } catch { /* manual stop remains available */ }
+    }
+    stream = listener ? listener.stream : await openMicrophone()
+    if (version !== captureVersion) {
+      release()
       recState.value = 'idle'
-      recSeconds.value = 0
       return
     }
-    transcribe(blob)
+    const mime = recorderMime()
+    const recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream)
+    const chunks = []
+    recorder.ondataavailable = ({ data }) => { if (data?.size) chunks.push(data) }
+    recorder.onerror = () => {
+      if (version !== captureVersion) return
+      ++captureVersion
+      toast('Audio recording was interrupted. Check the microphone and try again.', false)
+      endHandsFree()
+    }
+    recorder.onstop = () => {
+      release()
+      mediaRecorder = null
+      const blob = new Blob(chunks, { type: recorder.mimeType || chunks[0]?.type || 'audio/webm' })
+      if (version !== captureVersion || !blob.size) {
+        recState.value = 'idle'
+        recSeconds.value = 0
+        if (version === captureVersion) {
+          toast('The microphone returned an empty recording.', false)
+          endHandsFree()
+        }
+        return
+      }
+      transcribe(blob, mode, version)
+    }
+    let analyser = listener?.analyser
+    if (context && context.state !== 'suspended') {
+      analyser = context.createAnalyser()
+      analyser.fftSize = 1024
+      context.createMediaStreamSource(stream).connect(analyser)
+    }
+    recorder.start()
+    mediaRecorder = recorder
+    recSeconds.value = 0
+    recState.value = 'recording'
+    recTimer = setInterval(() => { recSeconds.value++ }, 1000)
+    if (mode !== 'dictate') listener.chime(mode === 'followup')
+    if (analyser) {
+      const options = mode === 'followup'
+        ? { ...FOLLOWUP_CAPTURE, noSpeechTicks: voiceTuning.value.followupTicks }
+        : {}
+      // Capture audio from the first frame. Only the speech meter skips the
+      // ready tone, so a cue by itself cannot send a silent command.
+      if (mode !== 'dictate') options.cueMs = 75
+      // Explicit dictation stays available for manual stop on quiet inputs.
+      if (mode === 'dictate') Object.assign(options, { noSpeechTicks: 150, maxMs: Infinity })
+      cancelWatch = watchSpeech(analyser, hadSpeech => {
+        stopRecording(!hadSpeech)
+        if (!hadSpeech) {
+          endHandsFree()
+          if (mode !== 'followup') toast('No speech detected. Check the selected microphone and try again.', false)
+        }
+      }, options)
+    }
+  } catch (err) {
+    release()
+    mediaRecorder = null
+    recState.value = 'idle'
+    if (version === captureVersion) {
+      endHandsFree()
+      toast(err.message || 'Could not start audio recording.', false)
+    }
   }
-  recSeconds.value = 0
-  recTimer = setInterval(() => {
-    recSeconds.value += 1
-  }, 1000)
-  mediaRecorder.start()
-  recState.value = 'recording'
-  // A voice exchange is underway, so an ack is probably about to be needed:
-  // warm the cache now (no-op for phrases already there) rather than paying the
-  // synthesis round-trip mid-run, where it would fall back to the browser voice.
-  prefetchPrompts()
 }
 
 function stopRecording(cancel = false) {
-  if (recState.value !== 'recording' || !mediaRecorder) return
-  recCancelled = cancel
-  mediaRecorder.stop() // onstop handles cleanup + the next state
+  if (cancel) {
+    ++captureVersion
+    transcription?.abort()
+  }
+  if (mediaRecorder?.state === 'recording') mediaRecorder.stop()
 }
 
-async function transcribe(blob) {
-  recState.value = 'transcribing'
+function cancelVoiceInput() {
+  stopRecording(true)
+  pendingVoiceText = null
+  endHandsFree()
+}
+
+function uploadRecording(blob, signal) {
   const ext = blob.type.includes('mp4') ? 'mp4' : blob.type.includes('ogg') ? 'ogg' : 'webm'
   const fd = new FormData()
   fd.append('file', blob, `recording.${ext}`)
+  return postForm('/audio/transcribe', fd, signal)
+}
+
+async function transcribe(blob, mode, version) {
+  recState.value = 'transcribing'
+  transcription = new AbortController()
   try {
-    const res = await postForm('/audio/transcribe', fd)
+    const res = await uploadRecording(blob, transcription.signal)
+    if (version !== captureVersion) return
     const text = (res.text || '').trim()
     if (res.error) {
       notifyBell(`Voice transcription failed: ${res.error}`, false)
@@ -805,10 +808,7 @@ async function transcribe(blob) {
     } else if (!text) {
       toast('No speech detected in the recording.', false)
       endHandsFree()
-    } else if (wakeEnabled.value && isSelfEcho(text)) {
-      // The capture was the assistant's own voice bouncing back (ack phrase or
-      // a fragment of the reply just read aloud) — drop it so it can't be sent
-      // as a command and answered, looping the conversation.
+    } else if (mode === 'followup' && isReplyEcho(text)) {
       endHandsFree()
     } else if (disabled.value) {
       // A run is streaming — sending is blocked right now, so queue the
@@ -821,9 +821,11 @@ async function transcribe(blob) {
     // we've applied the check, the spoken reply is stale for the next capture.
     lastSpokenText = ''
   } catch {
+    if (version !== captureVersion) return
     notifyBell('Transcription failed — check the Voice Input settings.', false)
     endHandsFree()
   } finally {
+    transcription = null
     recState.value = 'idle'
     recSeconds.value = 0
   }
@@ -831,36 +833,17 @@ async function transcribe(blob) {
 
 // ── Wake word ("Hey Axon", rustpotter WASM) ─────────────────────────────────
 // On-device keyword spotting (see lib/wakeword.js) — no Web Speech API. While
-// enabled, one mic stream stays open (steady OS indicator, audio never leaves
-// the device). On detection: a spoken ack ("Yes?" — see lib/voiceprompts.js,
-// chime only when nothing can speak), record the command through the normal
-// push-to-talk pipeline (auto-stopped by the silence watcher), transcribe
-// server-side, auto-send, and the reply is read aloud like any voice send.
+// enabled, one mic stream serves detection and recording. Detection starts the
+// recorder on that stream immediately and plays a brief ready tone.
 // When that spoken reply finishes naturally, follow-up mode briefly reopens
 // the mic so the next command needs no wake word (see startFollowupCapture).
 const wakeSupported = micSupported && wakeWordSupported
-const wakeEnabled = ref(wakeSupported && localStorage.getItem('axon-wake-word') === '1')
+const wakeEnabled = ref(false)
 const wakeState = ref('off') // 'off' | 'starting' | 'listening'
 let wake = null
 
-// Local hint only — the enrolled model itself lives server-side
-// (/api/wakeword/model). First time wake-word is turned on with no hint set,
-// EnrollWakeWord.vue opens instead of starting the detector immediately —
-// there is no bundled fallback model, so enrollment is required.
 const showEnrollWake = ref(false)
-function hasEnrolledWake() {
-  try {
-    return localStorage.getItem('axon-wake-enrolled') === '1'
-  } catch {
-    return false
-  }
-}
 function onWakeEnrolled() {
-  try {
-    localStorage.setItem('axon-wake-enrolled', '1')
-  } catch {
-    // storage unavailable — the toggle still proceeds for this session
-  }
   showEnrollWake.value = false
   setWakeEnabled(true)
 }
@@ -881,13 +864,14 @@ const handsFreePaused = ref(false)
 // While held during a listening window: the capture was stopped, so a resume
 // reopens a fresh one rather than trying to un-stop a MediaRecorder.
 let listeningHeld = false
+let followupTimer = null
 
 // The mic ('listening') feeds the orb the wake stream's own AnalyserNode
 // (wakeword.js) — a passive read that never touches playback. The 'speaking'
 // phase is handled separately by speakSample() below (a decoded envelope, not
 // an analyser), so orbAnalyser stays mic-only.
 const orbAnalyser = computed(() =>
-  handsFreePhase.value === 'listening' ? wake?.analyser || null : null
+  handsFreeActive.value && handsFreePhase.value === 'listening' ? wake?.analyser || null : null
 )
 
 const handsFreeStatusText = computed(() => {
@@ -898,12 +882,15 @@ const handsFreeStatusText = computed(() => {
 })
 
 function endHandsFree() {
+  clearTimeout(followupTimer)
+  followupTimer = null
   handsFreeActive.value = false
   handsFreePaused.value = false
   listeningHeld = false
   wake?.stopThinking()
   stopBargeMonitor()
-  bargeBusy = false
+  bargeCapture?.abort()
+  bargeCapture = null
   // The exchange is over (natural speech end, dismissal, error, cancel, tab
   // hidden): popups are no longer suppressed.
   voiceModeActive.value = false
@@ -921,11 +908,18 @@ function toggleHandsFreePause() {
 }
 
 function pauseHandsFree() {
+  if (bargeCapture) handsFreePhase.value = 'speaking'
+  bargeCapture?.abort()
+  bargeCapture = null
+  if (followupTimer !== null) {
+    clearTimeout(followupTimer)
+    followupTimer = null
+    listeningHeld = true
+  }
   handsFreePaused.value = true
   stopBargeMonitor()
   pauseReplyAudio() // no-op when nothing is playing
   if (recState.value === 'recording') {
-    wake?.cancelSilenceWatch()
     stopRecording(true) // discard — don't transcribe a half-spoken clip
     listeningHeld = true
   }
@@ -938,7 +932,7 @@ function resumeHandsFree() {
     listeningHeld = false
     startFollowupCapture() // reopen a fresh listening window (chime + raised bar)
   }
-  if (handsFreePhase.value === 'speaking' && bargeOn() && !bargeBusy) startBargeMonitor()
+  if (handsFreePhase.value === 'speaking' && bargeOn() && !handsFreePaused.value && !bargeCapture) startBargeMonitor()
 }
 
 // The overlay's close button: bail out of hands-free back to the normal chat
@@ -946,70 +940,38 @@ function resumeHandsFree() {
 // (recording, the agent run, or the read-aloud) the same way the equivalent
 // manual control would.
 function dismissHandsFree() {
-  if (recState.value === 'recording') stopRecording(true)
-  else if (disabled.value) stop()
+  cancelVoiceInput()
+  if (disabled.value) stop()
   else stopSpeaking()
-  endHandsFree()
 }
 
-async function onWakeDetected() {
-  // Already capturing something — a stray detection mid-capture is ignored.
-  if (recState.value !== 'idle') return
-  // The agent is mid-run or mid-reply: ignore "Hey Axon" here rather than
-  // interrupt — a fresh wake would just double up on the same exchange and,
-  // worse, risk answering the assistant's own voice as if it were a command.
-  if (disabled.value || speakingIdx.value >= 0) return
+function onWakeDetected() {
+  if (document.hidden || handsFreeActive.value || recState.value !== 'idle' ||
+      disabled.value || speakingIdx.value >= 0 || !wake?.running) return
   handsFreeActive.value = true
   handsFreePhase.value = 'listening'
-  // Answer first, then open the mic — the same order the Android client uses
-  // (play the ack blocking, then capture). Recording *through* the ack meant
-  // the assistant's own "I'm listening" bled into the capture and rode along on
-  // the command ("I'm listening turn on the lights"): echo cancellation on the
-  // always-open wake mic doesn't reliably cancel a full spoken phrase, and the
-  // self-echo net only drops a capture that is *nothing but* ack words, so an
-  // ack glued to a real command slips through. The acks are short, so the beat
-  // after them is where the user naturally starts talking anyway.
-  const spoke = await playPrompt(randomWakeAck())
-  if (!spoke) wake.chime()
-  // The ack took ~0.5-1s; re-check the guards in case a run started, the tab
-  // was hidden (which tears down the mic), or the user touched a control while
-  // it played.
-  if (disabled.value || recState.value !== 'idle' || speakingIdx.value >= 0 || !wake?.running) {
-    endHandsFree()
-    return
-  }
-  await startRecording(wake.stream)
-  // Cancel the capture when the window closed without anyone actually speaking
-  // (same contract the follow-up window uses). Uploading a silent clip is how
-  // the transcriber ends up inventing a stock phrase — "Thank you." — and
-  // sending it as if it were a command.
-  if (recState.value === 'recording') {
-    wake.watchSilence((hadSpeech) => {
-      stopRecording(!hadSpeech)
-      if (!hadSpeech) endHandsFree()
-    })
-  } else {
-    endHandsFree()
-  }
+  lastSpokenText = ''
+  startRecording('wake')
 }
 
 async function startWake() {
-  if (!wakeSupported || wakeState.value !== 'off') return
-  if (!wake) {
-    wake = createWakeWord({
-      onDetection: onWakeDetected,
-      onState: (s) => {
-        wakeState.value = s
-      },
-    })
-  }
+  if (!wakeSupported || chatClosed || document.hidden || recState.value !== 'idle' || wakeState.value !== 'off') return
+  const listener = createWakeWord({
+    onDetection: onWakeDetected,
+    onError: message => {
+      if (wake !== listener || chatClosed) return
+      cancelVoiceInput()
+      setWakeEnabled(false)
+      notifyBell(message, false)
+    },
+    onState: state => { if (wake === listener) wakeState.value = state },
+  })
+  wake = listener
   wakeState.value = 'starting'
   try {
-    await wake.start()
-    // Warm the spoken-ack cache so "Yes?" plays the instant a wake is heard
-    // (fire-and-forget; misses fall back to the browser voice, then the chime).
-    prefetchPrompts()
+    await listener.start()
   } catch (err) {
+    if (wake !== listener || chatClosed) return
     wakeState.value = 'off'
     wakeEnabled.value = false
     endHandsFree()
@@ -1018,14 +980,10 @@ async function startWake() {
     } catch {
       // storage unavailable — session-only state is fine
     }
-    const denied = err?.name === 'NotAllowedError'
-    toast(
-      denied
-        ? 'Microphone access was denied — wake word turned off.'
-        : 'The wake word engine failed to load — see the browser console.',
-      false
-    )
-    if (!denied) console.error('wake word start failed:', err)
+    if (err instanceof WakeEnrollmentRequired) {
+      showEnrollWake.value = true
+    }
+    toast(err?.message || 'Could not start the wake word listener. Try again.', false)
   }
 }
 
@@ -1045,11 +1003,21 @@ function setWakeEnabled(on) {
 }
 
 function toggleWake() {
-  if (!wakeEnabled.value && !hasEnrolledWake()) {
-    showEnrollWake.value = true
-    return
-  }
   setWakeEnabled(!wakeEnabled.value)
+}
+
+async function restoreWakePreference() {
+  if (!wakeSupported || localStorage.getItem('axon-wake-word') !== '1') return
+  try {
+    const permission = await navigator.permissions.query({ name: 'microphone' })
+    if (permission.state === 'granted' && !chatClosed && !wake) {
+      wakeEnabled.value = true
+      startWake()
+    }
+  } catch {
+    // Some browsers only expose microphone permission during a user gesture.
+    // The wake button can start the listener on an explicit tap.
+  }
 }
 
 // ── Follow-up mode ───────────────────────────────────────────────────────────
@@ -1069,6 +1037,7 @@ function followupClear() {
     wakeEnabled.value &&
     wake?.running &&
     !disabled.value &&
+    handsFreeActive.value &&
     !handsFreePaused.value &&
     recState.value === 'idle' &&
     speakingIdx.value < 0 &&
@@ -1076,30 +1045,18 @@ function followupClear() {
   )
 }
 
-// Long enough to cover the ~0.2s soft note plus its output-path tail.
-const CHIME_SETTLE_MS = 300
-
 function startFollowupCapture() {
-  // Small gap after playback so the speaker tail can't register as speech.
-  setTimeout(async () => {
+  if (handsFreePaused.value) {
+    listeningHeld = true
+    return
+  }
+  clearTimeout(followupTimer)
+  // Let reply playback drain before sounding the next ready cue.
+  followupTimer = setTimeout(() => {
+    followupTimer = null
     if (!followupClear()) return
-    // The soft chime alone opens the window — no spoken prompt. The mic waits
-    // for it to finish rather than opening behind it: it plays out of the same
-    // speaker the mic is listening to, and hearing our own chime would count as
-    // the speech onset this window is watching for, so an empty follow-up would
-    // capture and transcribe itself instead of quietly cancelling.
-    wake.chime(true)
-    await new Promise((r) => setTimeout(r, CHIME_SETTLE_MS))
-    if (!followupClear()) return // state may have shifted while the chime played
-    handsFreeActive.value = true
     handsFreePhase.value = 'listening'
-    startRecording(wake.stream)
-    wake.watchSilence((hadSpeech) => {
-      stopRecording(!hadSpeech)
-      if (!hadSpeech) endHandsFree()
-      // Follow-up window length is user-tunable so it doesn't close before the
-      // user starts answering (a common "it just stopped" cause on mobile).
-    }, { ...FOLLOWUP_CAPTURE, noSpeechTicks: voiceTuning.value.followupTicks })
+    startRecording('followup')
   }, 250)
 }
 
@@ -1114,7 +1071,7 @@ function startFollowupCapture() {
 // the tuning panel).
 const BARGE_ONSET_TICKS = 2 // ~120ms of loud mic (60ms ticks) before pausing
 let bargeTimer = null
-let bargeBusy = false
+let bargeCapture = null
 
 function bargeOn() {
   return voiceTuning.value.bargeEnabled === 1
@@ -1122,6 +1079,8 @@ function bargeOn() {
 
 function pauseReplyAudio() {
   if (streamingSpeech) streamingSpeech.pauseAudio()
+  else if (readAloudSpeech) readAloudSpeech.pauseAudio()
+  else if (synthUtterance) window.speechSynthesis.pause()
   else if (audioEl) {
     try {
       audioEl.pause()
@@ -1133,20 +1092,18 @@ function pauseReplyAudio() {
 
 function resumeReplyAudio() {
   if (streamingSpeech) streamingSpeech.resumeAudio()
+  else if (readAloudSpeech) readAloudSpeech.resumeAudio()
+  else if (synthUtterance) window.speechSynthesis.resume()
   else if (audioEl) audioEl.play().catch(() => {})
 }
 
 function startBargeMonitor() {
   if (bargeTimer || !bargeOn() || !wake?.analyser) return
   const analyser = wake.analyser
-  const data = new Float32Array(analyser.fftSize)
   const onset = voiceTuning.value.bargeOnsetLevel / 1000
   let loud = 0
   bargeTimer = setInterval(() => {
-    analyser.getFloatTimeDomainData(data)
-    let acc = 0
-    for (let i = 0; i < data.length; i++) acc += data[i] * data[i]
-    const rms = Math.sqrt(acc / data.length)
+    const rms = readLevel(analyser)
     if (rms > onset) loud++
     else loud = 0
     if (loud >= BARGE_ONSET_TICKS) {
@@ -1166,86 +1123,53 @@ function stopBargeMonitor() {
 // / nothing (so the caller resumes the reply instead of interrupting it). Its
 // own MediaRecorder + silence watch, separate from the push-to-talk state
 // machine, so it never sends on its own.
-async function captureBargeClip() {
+async function captureBargeClip(signal) {
   const stream = wake?.stream
   const analyser = wake?.analyser
   if (!stream || !analyser) return ''
   const mime = recorderMime()
-  let rec
-  try {
-    rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream)
-  } catch {
-    return ''
-  }
+  const recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream)
   const chunks = []
-  rec.ondataavailable = (e) => {
-    if (e.data && e.data.size > 0) chunks.push(e.data)
-  }
-  const stopped = new Promise((resolve) => {
-    rec.onstop = resolve
-  })
-  rec.start()
-  // Stop on ~1.2s of quiet after a raised-bar onset, or a 4s cap. The raised bar
-  // (FOLLOWUP_CAPTURE.speechRms) rejects distant/quiet talkers.
-  await new Promise((resolve) => {
-    const data = new Float32Array(analyser.fftSize)
-    let hadSpeech = false
-    let quiet = 0
-    let ticks = 0
-    const t = setInterval(() => {
-      analyser.getFloatTimeDomainData(data)
-      let acc = 0
-      for (let i = 0; i < data.length; i++) acc += data[i] * data[i]
-      const rms = Math.sqrt(acc / data.length)
-      ticks++
-      if (rms > FOLLOWUP_CAPTURE.speechRms) {
-        hadSpeech = true
-        quiet = 0
-      } else if (hadSpeech) {
-        quiet++
-      }
-      if ((hadSpeech && quiet >= 12) || ticks >= 40) {
-        clearInterval(t)
-        resolve()
-      }
-    }, 100)
-  })
+  recorder.ondataavailable = ({ data }) => { if (data?.size) chunks.push(data) }
+  let hadSpeech = false
+  const stop = () => { if (recorder.state === 'recording') recorder.stop() }
+  recorder.start()
+  const stopped = new Promise(resolve => { recorder.onstop = resolve })
+  signal.addEventListener('abort', stop, { once: true })
+  const cancelWatch = watchSpeech(analyser, heard => {
+    hadSpeech = heard
+    stop()
+  }, { ...FOLLOWUP_CAPTURE, maxMs: 4000 })
   try {
-    rec.stop()
-  } catch {
-    /* already stopped */
+    await stopped
+  } finally {
+    signal.removeEventListener('abort', stop)
+    cancelWatch()
   }
-  await stopped
-  const blob = new Blob(chunks, { type: rec.mimeType || 'audio/webm' })
-  if (blob.size < 1024) return '' // no real speech — a clap/click
-  const ext = blob.type.includes('mp4') ? 'mp4' : blob.type.includes('ogg') ? 'ogg' : 'webm'
-  const fd = new FormData()
-  fd.append('file', blob, `barge.${ext}`)
-  try {
-    const res = await postForm('/audio/transcribe', fd)
-    const text = (res.text || '').trim()
-    if (res.error || !text) return '' // cough/echo → server silence filter returns empty
-    if (wakeEnabled.value && isSelfEcho(text)) return '' // leaked reply audio
-    return text
-  } catch {
-    return ''
-  }
+  if (signal.aborted || !hadSpeech) return ''
+  const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' })
+  if (!blob.size) return ''
+  const res = await uploadRecording(blob, signal)
+  const text = (res.text || '').trim()
+  return res.error || isReplyEcho(text, streamingSpeech?.full || lastSpokenText) ? '' : text
 }
 
 async function onBargeTrigger() {
-  if (bargeBusy) return
-  bargeBusy = true
+  if (bargeCapture) return
+  const capture = new AbortController()
+  bargeCapture = capture
   stopBargeMonitor()
   pauseReplyAudio() // silence the reply so the capture isn't fighting it
   // Flip the orb to LISTENING for the capture — in this phase it reads the mic
   // analyser directly, so it's reactive to your voice, not a frozen SPEAKING.
   handsFreePhase.value = 'listening'
-  const text = await captureBargeClip()
+  const text = await captureBargeClip(capture.signal).catch(() => '')
+  if (capture.signal.aborted) return
+  bargeCapture = null
   if (!text) {
     // Cough / leaked echo / nothing — resume the reply and keep listening.
     resumeReplyAudio()
     handsFreePhase.value = 'speaking'
-    bargeBusy = false
     if (handsFreeActive.value) startBargeMonitor()
     return
   }
@@ -1259,7 +1183,6 @@ async function onBargeTrigger() {
   currentRunId = null
   disabled.value = false
   handsFreePhase.value = 'thinking'
-  bargeBusy = false
   sendMessage(text, true)
 }
 
@@ -1279,7 +1202,7 @@ function onVisibilityChange() {
       if (!document.hidden) return // came back during the grace window
       // Genuinely backgrounded: release the mic (OS indicator off, battery
       // spared). Listening resumes when the tab returns.
-      if (recState.value === 'recording' && wake?.running) stopRecording(true)
+      if (handsFreeActive.value || recState.value === 'recording' && wake?.running) cancelVoiceInput()
       wake?.stop()
       endHandsFree()
     }, HIDDEN_GRACE_MS)
@@ -1353,6 +1276,7 @@ function attachSpeakEnvelope(el, blob) {
 // listening/thinking, speakingIdx covers speaking. Both watchers are no-ops
 // unless a wake-triggered exchange is actually active.
 watch(recState, (state) => {
+  if (state === 'idle' && wakeEnabled.value && wakeState.value === 'off') startWake()
   if (!handsFreeActive.value) return
   if (state === 'recording') handsFreePhase.value = 'listening'
   else if (state === 'transcribing') handsFreePhase.value = 'thinking'
@@ -1374,7 +1298,7 @@ watch(handsFreePhase, (phase) => {
   if (phase === 'thinking' && handsFreeActive.value) wake?.startThinking()
   else wake?.stopThinking()
   // Barge monitor listens for an interruption only while a reply is playing.
-  if (phase === 'speaking' && handsFreeActive.value && bargeOn() && !bargeBusy) startBargeMonitor()
+  if (phase === 'speaking' && handsFreeActive.value && bargeOn() && !handsFreePaused.value && !bargeCapture) startBargeMonitor()
   else if (phase !== 'speaking') stopBargeMonitor()
 })
 
@@ -1401,7 +1325,6 @@ function releaseAudio() {
 
 function stopSpeaking() {
   followupEligible = false
-  stopPrompt()
   abortStreamingSpeech()
   abortReadAloud()
   speakSeq += 1
@@ -1463,6 +1386,7 @@ function speakWithSynthesis(idx, text) {
   clearSpeakEnvelope()
   if (!ttsSupported) {
     if (speakingIdx.value === idx) speakingIdx.value = -1
+    endHandsFree()
     return
   }
   const synth = window.speechSynthesis
@@ -1475,7 +1399,8 @@ function speakWithSynthesis(idx, text) {
   // Split handlers for the same reason as the audio element: only a natural
   // end may open the follow-up window, never an error or a user stop.
   u.onend = () => {
-    if (synthUtterance === u) synthUtterance = null
+    if (synthUtterance !== u) return
+    synthUtterance = null
     if (speakingIdx.value === idx) {
       speakingIdx.value = -1
       const followup = followupEligible
@@ -1492,7 +1417,8 @@ function speakWithSynthesis(idx, text) {
     }
   }
   u.onerror = () => {
-    if (synthUtterance === u) synthUtterance = null
+    if (synthUtterance !== u) return
+    synthUtterance = null
     followupEligible = false
     if (speakingIdx.value === idx) speakingIdx.value = -1
     endHandsFree()
@@ -1501,7 +1427,8 @@ function speakWithSynthesis(idx, text) {
   setTimeout(() => {
     if (seq !== speakSeq) return
     synth.speak(u)
-    synth.resume()
+    if (handsFreePaused.value) synth.pause()
+    else synth.resume()
   }, 150)
 }
 
@@ -1516,7 +1443,7 @@ async function toggleSpeak(idx) {
   if (!text) return
   speakingIdx.value = idx
   // Remember the reply we're about to speak so a capture that echoes it back
-  // can be dropped by isSelfEcho() instead of answered.
+  // can be recognized during the follow-up window.
   lastSpokenText = text
 
   if (audioSupported) {
@@ -1890,9 +1817,9 @@ function onWindowKeydown(e) {
   }
   // Escape discards an in-progress recording before it ever reaches the
   // transcriber; checked before the run-stop branch so recording wins.
-  if (e.key === 'Escape' && recState.value === 'recording') {
+  if (e.key === 'Escape' && recState.value !== 'idle') {
     e.preventDefault()
-    stopRecording(true)
+    cancelVoiceInput()
     return
   }
   // Escape stops the current run while the chat page is visible.
@@ -1932,15 +1859,12 @@ onMounted(async () => {
   // Detect an optional local native TTS service once per visit, so the first
   // spoken reply doesn't pay the probe.
   probeLocal()
-  // Wake word survives reloads: getUserMedia without a gesture is allowed once
-  // mic permission is granted; if it was revoked, startWake's catch turns the
-  // toggle back off.
-  if (wakeEnabled.value) startWake()
-  await loadConversations()
 
   // Every visit starts in a fresh conversation; past threads stay reachable
   // from the sidebar.
   newChat()
+  restoreWakePreference()
+  await loadConversations()
 
   nextTick(() => {
     focusComposer()
@@ -1950,12 +1874,13 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  chatClosed = true
   unsubscribeWs?.()
   window.removeEventListener('keydown', onWindowKeydown)
   document.removeEventListener('visibilitychange', onVisibilityChange)
   clearTimeout(hiddenTimer)
   clearRunWatchdog()
-  stopRecording(true)
+  cancelVoiceInput()
   wake?.stop()
   clearInterval(recTimer)
   stopSpeaking()
@@ -2265,7 +2190,7 @@ watch(disabled, (newVal) => {
         @click="onSecureLinkClick"
       >
         <div
-          v-if="voiceConversation || messages.length === 0"
+          v-if="messages.length === 0"
           class="chat-welcome"
         >
           <div class="conversation-cover">
@@ -2292,7 +2217,7 @@ watch(disabled, (newVal) => {
           </div>
         </div>
 
-        <template v-if="!voiceConversation">
+        <template v-else>
           <template
             v-for="(msg, idx) in messages"
             :key="idx"
@@ -2445,6 +2370,13 @@ watch(disabled, (newVal) => {
             aria-hidden="true"
           />
           <span>Transcribing…</span>
+          <button
+            class="voice-cancel"
+            type="button"
+            @click="cancelVoiceInput"
+          >
+            Cancel
+          </button>
         </div>
         <div class="chat-input-floating">
           <textarea
@@ -2460,9 +2392,10 @@ watch(disabled, (newVal) => {
           <button
             v-if="wakeSupported"
             class="btn-mic btn-wake"
+            :disabled="recState !== 'idle'"
             :class="{ 'is-listening': wakeState === 'listening' }"
             type="button"
-            :title="wakeEnabled ? 'Wake word is on — say “Hey Axon” (click to turn off)' : 'Turn on the “Hey Axon” wake word'"
+            :title="wakeState === 'starting' ? 'Starting wake word (click to cancel)' : wakeEnabled ? 'Wake word is on — say “Hey Axon” (click to turn off)' : 'Turn on the “Hey Axon” wake word'"
             @click="toggleWake"
           >
             <svg
@@ -2527,7 +2460,7 @@ watch(disabled, (newVal) => {
             class="btn-mic"
             :class="{ 'is-recording': recState === 'recording' }"
             type="button"
-            :disabled="disabled || recState === 'transcribing'"
+            :disabled="disabled || recState === 'transcribing' || recState === 'starting' || wakeState === 'starting'"
             :title="recState === 'recording' ? 'Stop and transcribe (Esc to cancel)' : 'Dictate a message'"
             @click="recState === 'recording' ? stopRecording() : startRecording()"
           >

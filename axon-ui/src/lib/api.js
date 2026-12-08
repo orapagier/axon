@@ -1,4 +1,4 @@
-async function api(method, path, body) {
+async function api(method, path, body, signal) {
   const masterKey = localStorage.getItem('AXON_MASTER_KEY')
   // FormData bodies must let fetch set the multipart boundary itself — a
   // manual Content-Type would produce an unparseable request.
@@ -6,7 +6,7 @@ async function api(method, path, body) {
   const headers = isForm ? {} : { 'Content-Type': 'application/json' }
   if (masterKey) headers['Authorization'] = `Bearer ${masterKey}`
 
-  const opts = { method, headers }
+  const opts = { method, headers, signal }
   if (body !== undefined) opts.body = isForm ? body : JSON.stringify(body)
 
   const r = await fetch('/api' + path, opts)
@@ -38,7 +38,7 @@ async function api(method, path, body) {
 
 export const get = (path) => api('GET', path)
 export const post = (path, body) => api('POST', path, body)
-export const postForm = (path, formData) => api('POST', path, formData)
+export const postForm = (path, formData, signal) => api('POST', path, formData, signal)
 export const put = (path, body) => api('PUT', path, body)
 // `body` is optional — DELETE endpoints that scope the delete (e.g. clearing
 // one notification vs. all) read it; the rest call this with the path alone.

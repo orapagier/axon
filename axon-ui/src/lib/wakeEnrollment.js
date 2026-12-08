@@ -5,6 +5,8 @@
 // mirroring axon-voice's WavRecorder(cleanSignal=true): those effects strip
 // the quiet signal a wake model gets matched against.
 
+import { openMicrophone } from './microphone.js'
+
 const SAMPLE_RATE = 16000
 
 /** Wrap 16-bit PCM samples in a standard 44-byte WAV header. */
@@ -37,6 +39,38 @@ export function encodeWav(float32, sampleRate = SAMPLE_RATE) {
   return new Blob([buffer], { type: 'audio/wav' })
 }
 
+// A silent or empty take cannot train a phrase. Keep a short margin around
+// speech so long recording-button lead-ins do not become part of the model.
+export function encodeWakeTake(samples, rate) {
+  const frame = Math.round(rate / 100)
+  let first = -1
+  let last = 0
+  for (let i = 0; i < samples.length; i += frame) {
+    const end = Math.min(i + frame, samples.length)
+    let energy = 0
+    for (let j = i; j < end; j++) energy += samples[j] ** 2
+    if (Math.sqrt(energy / (end - i)) > 0.004) {
+      if (first < 0) first = i
+      last = end
+    }
+  }
+  if (first < 0) return null
+  const pad = Math.round(rate * 0.15)
+  const clip = samples.subarray(Math.max(0, first - pad), last + pad)
+  if (rate === SAMPLE_RATE) return encodeWav(clip)
+  // Average source samples in each output bin (normally 44.1/48k -> 16k).
+  const ratio = rate / SAMPLE_RATE
+  const output = new Float32Array(Math.round(clip.length / ratio))
+  for (let i = 0; i < output.length; i++) {
+    const start = Math.min(clip.length - 1, Math.floor(i * ratio))
+    const end = Math.min(clip.length, Math.max(start + 1, Math.floor((i + 1) * ratio)))
+    let sum = 0
+    for (let j = start; j < end; j++) sum += clip[j]
+    output[i] = sum / (end - start)
+  }
+  return encodeWav(output)
+}
+
 /** One-take-at-a-time recorder. start() begins capture and reports RMS level
  *  (0..1) via onLevel roughly every audio callback; stop() tears the graph
  *  down and returns the take as a WAV Blob. */
@@ -51,12 +85,16 @@ export function createTakeRecorder() {
   async function start(onLevel) {
     chunks = []
     const Ctx = window.AudioContext || window.webkitAudioContext
-    // Best-effort — not every browser honors the constructor's sampleRate
-    // hint, so the actual encode rate below always reads back ctx.sampleRate.
-    ctx = new Ctx({ sampleRate: SAMPLE_RATE })
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
-    })
+    // Use the device rate for the live graph. Some browsers cannot connect a
+    // microphone track to a live context running at a different rate.
+    ctx = new Ctx()
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {})
+    const input = await openMicrophone({ echoCancellation: false, noiseSuppression: false, autoGainControl: false })
+    if (!ctx) {
+      input.getTracks().forEach(track => track.stop())
+      return
+    }
+    stream = input
     source = ctx.createMediaStreamSource(stream)
     proc = ctx.createScriptProcessor(4096, 1, 1)
     // ScriptProcessorNode only fires onaudioprocess once connected through to
@@ -92,7 +130,7 @@ export function createTakeRecorder() {
     const rate = ctx?.sampleRate || SAMPLE_RATE
     ctx?.close().catch(() => {})
     ctx = stream = source = proc = silence = null
-    return encodeWav(merged, rate)
+    return encodeWakeTake(merged, rate)
   }
 
   return { start, stop }

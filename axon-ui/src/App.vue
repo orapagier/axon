@@ -520,6 +520,7 @@ async function logout() {
           <component
             :is="PAGES[item.id]"
             v-if="activePage === item.id || (KEEP_MOUNTED.has(item.id) && visitedPages.has(item.id))"
+            @open-chat="navigate('chat')"
           />
         </section>
       </div>

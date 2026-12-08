@@ -4,7 +4,8 @@
 // never leaves the machine. The runtime assets and the personal .rpw model are
 // served from /rustpotter/ (copies of rustpotter-worklet@3.0.3 dist files —
 // re-copy them if the npm package is ever upgraded).
-import { RustpotterService, ScoreMode } from 'rustpotter-worklet'
+import { ScoreMode } from 'rustpotter-worklet'
+import { openMicrophone } from './microphone.js'
 
 const ASSETS = {
   workletPath: '/rustpotter/rustpotter-worklet.min.js',
@@ -13,10 +14,49 @@ const ASSETS = {
 }
 // The personal model built via EnrollWakeWord.vue (served from
 // /api/wakeword/model, auth-gated like the rest of /api/*). There is no
-// shared/default fallback model — ChatPage.vue's toggleWake() only ever
-// calls start() once enrollment has happened.
+// shared/default fallback model. A missing model opens enrollment in Chat.
 const PERSONAL_MODEL_URL = '/api/wakeword/model'
 const MODEL_KEY = 'hey axon'
+
+export class WakeEnrollmentRequired extends Error {}
+
+async function loadWakeModel(signal) {
+  const masterKey = localStorage.getItem('AXON_MASTER_KEY')
+  const headers = masterKey ? { Authorization: `Bearer ${masterKey}` } : {}
+  const response = await fetch(PERSONAL_MODEL_URL, { headers, signal, cache: 'no-store' })
+  if (response.status === 404) throw new WakeEnrollmentRequired('Record your wake phrase for this Axon instance.')
+  if (!response.ok) throw new Error(`Could not load the wake phrase from this instance (HTTP ${response.status}).`)
+  return response.arrayBuffer()
+}
+
+// The packaged client waits indefinitely when the worker script or WASM fails
+// to load. Use the bundled worker protocol so a failed startup releases the mic.
+function workerCommand(worker, command, payload, reply, signal, transfer = []) {
+  return new Promise((resolve, reject) => {
+    signal.throwIfAborted()
+    const timeout = setTimeout(() => finish(reject, new Error('The wake word detector timed out during startup. Try again.')), 15000)
+    function finish(callback, value) {
+      clearTimeout(timeout)
+      worker.removeEventListener('message', onMessage)
+      worker.removeEventListener('error', onError)
+      signal.removeEventListener('abort', onAbort)
+      callback(value)
+    }
+    function onMessage({ data }) {
+      if (data[0] === reply) finish(resolve, data[1])
+    }
+    function onError() { finish(reject, new Error('Could not load the wake word worker for this site.')) }
+    function onAbort() { finish(reject, signal.reason) }
+    worker.addEventListener('message', onMessage)
+    worker.addEventListener('error', onError)
+    signal.addEventListener('abort', onAbort)
+    try {
+      worker.postMessage([command, payload], transfer)
+    } catch (err) {
+      finish(reject, err)
+    }
+  })
+}
 
 // Mirrors the CLI flags that passed the live mic test (spot -g -e -t 0.47):
 // eager detection at 10 partial scores, gain normalization on, band-pass off.
@@ -37,29 +77,6 @@ const DETECTOR_CONFIG = {
   bandPassHighCutoff: 400,
 }
 
-// Command capture bounds (silence watcher): stop after 1.4s of quiet once
-// speech was heard, give up if nothing is said within 5s. MAX_TICKS is only a
-// runaway safety net (a noisy room where the level never drops long enough to
-// trip QUIET_TICKS) — 60s, not 12s, so a genuinely long voice message is never
-// cut off mid-sentence. Normal speech still ends 1.4s after the talker stops.
-const RMS_SPEECH = 0.012
-const QUIET_TICKS = 14
-const NO_SPEECH_TICKS = 50
-const MAX_TICKS = 600
-
-// Speech onset needs this many *consecutive* ticks (300ms) over the bar before
-// the capture counts as "someone spoke". A single tick used to latch it, so one
-// door slam, cough, or shouted word two rooms away marked the whole window as
-// speech — the clip then got uploaded and transcribed into something nobody
-// said. Real speech holds the level far longer than 300ms; impulse noise
-// doesn't. Mirrored in axon-voice SilenceWatcher — keep the two in step.
-const SPEECH_ONSET_TICKS = 3
-
-// Follow-up capture (reopened mic after a spoken reply, no wake word said)
-// deliberately listens with a raised speech bar: onset must be ~2x the normal
-// RMS and arrive within 5s of the chime that opens the window, so
-// room-level chatter from people nearby cancels the window instead of being
-// transcribed and sent as a command.
 export const FOLLOWUP_CAPTURE = { speechRms: 0.025, noSpeechTicks: 50 }
 
 export const wakeWordSupported =
@@ -68,15 +85,15 @@ export const wakeWordSupported =
   typeof AudioWorkletNode !== 'undefined' &&
   typeof WebAssembly !== 'undefined'
 
-export function createWakeWord({ onDetection, onState }) {
+export function createWakeWord({ onDetection, onState, onError }) {
   let ctx = null
-  let service = null
+  let worker = null
+  const controller = new AbortController()
   let stream = null
   let source = null
   let node = null
   let analyser = null
   let running = false
-  let silenceTimer = null
   let thinkingTimer = null
   let thinkingAlt = false
 
@@ -85,7 +102,7 @@ export function createWakeWord({ onDetection, onState }) {
       const Ctx = window.AudioContext || window.webkitAudioContext
       ctx = new Ctx()
     }
-    if (ctx.state === 'suspended') ctx.resume()
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {})
     return ctx
   }
 
@@ -93,18 +110,33 @@ export function createWakeWord({ onDetection, onState }) {
     if (running) return
     try {
       ensureCtx()
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      const { signal } = controller
+      const model = await loadWakeModel(signal)
+      signal.throwIfAborted()
+      const input = await openMicrophone({ echoCancellation: true, noiseSuppression: true, autoGainControl: true })
+      if (signal.aborted) {
+        input.getTracks().forEach(track => track.stop())
+        return
+      }
+      stream = input
+      const wasm = await fetch(ASSETS.wasmPath, { signal })
+      if (!wasm.ok) throw new Error(`Could not load the wake word detector (HTTP ${wasm.status}).`)
+      const wasmBytes = await wasm.arrayBuffer()
+      signal.throwIfAborted()
+      worker = new Worker(ASSETS.workerPath)
+      const ready = await workerCommand(worker, 'start', { sampleRate: ctx.sampleRate, wasmBytes, config: DETECTOR_CONFIG }, 'started', signal, [wasmBytes])
+      if (!ready) throw new Error('The browser could not initialize the WebAssembly wake word detector.')
+      const added = await workerCommand(worker, 'add_wakeword', [MODEL_KEY, model], 'wakeword_added', signal, [model])
+      if (!added) throw new WakeEnrollmentRequired('The saved wake phrase could not be read. Record it again.')
+      await ctx.audioWorklet.addModule(ASSETS.workletPath)
+      signal.throwIfAborted()
+      node = new AudioWorkletNode(ctx, 'rustpotter-worklet', { numberOfOutputs: 0 })
+      const connected = await workerCommand(worker, 'start_port', node.port, 'port_started', signal, [node.port])
+      signal.throwIfAborted()
+      if (!connected) throw new Error('Could not connect the microphone audio processor to the wake word detector.')
+      worker.addEventListener('message', ({ data }) => {
+        if (running && data[0] === 'detection') onDetection(data[1])
       })
-      service = await RustpotterService.new(ctx.sampleRate, ASSETS, DETECTOR_CONFIG)
-      service.onDetection((d) => {
-        if (running) onDetection(d)
-      })
-      const masterKey = localStorage.getItem('AXON_MASTER_KEY')
-      const authHeaders = masterKey ? { Authorization: `Bearer ${masterKey}` } : {}
-      const ok = await service.addWakewordByPath(MODEL_KEY, PERSONAL_MODEL_URL, authHeaders)
-      if (!ok) throw new Error('wake word model rejected')
-      node = await service.getProcessorNode(ctx)
       source = ctx.createMediaStreamSource(stream)
       analyser = ctx.createAnalyser()
       analyser.fftSize = 1024
@@ -113,17 +145,29 @@ export function createWakeWord({ onDetection, onState }) {
       // be connected onward (connect() throws IndexSizeError on a 0-output
       // node); feeding it input is enough to keep the worklet processing.
       source.connect(node)
+      if (ctx.state === 'suspended') throw new Error('Tap the wake word button again to activate microphone audio in this tab.')
+      const track = stream.getAudioTracks()[0]
+      if (!track || track.readyState === 'ended') throw new Error('The microphone disconnected during startup.')
+      function interrupted() {
+        if (!running) return
+        stop()
+        onError?.('Wake word listening stopped. Check the microphone and turn the wake word on again.')
+      }
+      track.addEventListener('ended', interrupted, { signal })
+      node.addEventListener('processorerror', interrupted, { signal })
+      worker.addEventListener('error', interrupted, { signal })
       running = true
       onState('listening')
     } catch (err) {
-      await teardown()
+      if (controller.signal.aborted) return
+      teardown()
       throw err
     }
   }
 
-  async function teardown() {
+  function teardown() {
+    controller.abort()
     running = false
-    cancelSilenceWatch()
     try {
       source?.disconnect()
     } catch {
@@ -134,18 +178,15 @@ export function createWakeWord({ onDetection, onState }) {
     } catch {
       // already disconnected
     }
-    if (service) {
-      // dispose before close: close() alone leaves the worklet port dangling
-      await service.disposeProcessorNode().catch(() => {})
-      await service.close().catch(() => {})
-    }
-    stream?.getTracks().forEach((t) => t.stop())
-    service = stream = source = node = analyser = null
+    worker?.terminate()
+    stream?.getTracks().forEach(track => track.stop())
+    ctx?.close().catch(() => {})
+    ctx = worker = stream = source = node = analyser = null
   }
 
-  async function stop() {
+  function stop() {
     stopThinking()
-    await teardown()
+    teardown()
     onState('off')
   }
 
@@ -188,75 +229,24 @@ export function createWakeWord({ onDetection, onState }) {
     thinkingTimer = null
   }
 
-  // Two rising sine notes, ~0.3s — "I'm listening" without shipping assets.
-  // Reuses the worklet's AudioContext, which the enable click already unlocked.
-  // soft=true plays a single quieter note: the follow-up window cue, distinct
-  // from the wake chime so the user knows no wake word was (or is) needed.
+  // A short ready tone leaves room for speech immediately after detection.
   function chime(soft = false) {
     try {
       const c = ensureCtx()
       const t = c.currentTime
       const osc = c.createOscillator()
       const gain = c.createGain()
-      osc.type = 'sine'
-      if (soft) {
-        osc.frequency.setValueAtTime(880, t)
-      } else {
-        osc.frequency.setValueAtTime(660, t)
-        osc.frequency.setValueAtTime(880, t + 0.1)
-      }
-      const peak = soft ? 0.08 : 0.15
-      const dur = soft ? 0.18 : 0.3
+      osc.frequency.value = soft ? 880 : 660
       gain.gain.setValueAtTime(0.0001, t)
-      gain.gain.exponentialRampToValueAtTime(peak, t + 0.02)
-      gain.gain.exponentialRampToValueAtTime(0.0001, t + dur)
+      gain.gain.exponentialRampToValueAtTime(soft ? 0.04 : 0.06, t + 0.01)
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.055)
       osc.connect(gain)
       gain.connect(c.destination)
       osc.start(t)
-      osc.stop(t + dur + 0.02)
+      osc.stop(t + 0.06)
     } catch {
       // no audio — the button state change is still visible
     }
-  }
-
-  // Watches mic level after a detection so the command recording stops itself
-  // when the user finishes talking; onDone fires exactly once, with hadSpeech
-  // so the caller can drop captures where nobody actually spoke. The follow-up
-  // window passes FOLLOWUP_CAPTURE to raise the speech bar and shorten the
-  // wait (the same raised bar also keeps background chatter from extending an
-  // already-running capture).
-  function watchSilence(onDone, { speechRms = RMS_SPEECH, noSpeechTicks = NO_SPEECH_TICKS } = {}) {
-    cancelSilenceWatch()
-    if (!analyser) return
-    const data = new Float32Array(analyser.fftSize)
-    let hadSpeech = false
-    let quiet = 0
-    let loud = 0
-    let ticks = 0
-    silenceTimer = setInterval(() => {
-      analyser.getFloatTimeDomainData(data)
-      let acc = 0
-      for (let i = 0; i < data.length; i++) acc += data[i] * data[i]
-      const rms = Math.sqrt(acc / data.length)
-      ticks++
-      if (rms > speechRms) {
-        loud++
-        if (loud >= SPEECH_ONSET_TICKS) hadSpeech = true
-        quiet = 0
-      } else {
-        loud = 0
-        if (hadSpeech) quiet++
-      }
-      if ((hadSpeech && quiet >= QUIET_TICKS) || (!hadSpeech && ticks >= noSpeechTicks) || ticks >= MAX_TICKS) {
-        cancelSilenceWatch()
-        onDone(hadSpeech)
-      }
-    }, 100)
-  }
-
-  function cancelSilenceWatch() {
-    clearInterval(silenceTimer)
-    silenceTimer = null
   }
 
   return {
@@ -265,8 +255,6 @@ export function createWakeWord({ onDetection, onState }) {
     chime,
     startThinking,
     stopThinking,
-    watchSilence,
-    cancelSilenceWatch,
     get stream() {
       return stream
     },
