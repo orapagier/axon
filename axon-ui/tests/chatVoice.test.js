@@ -4,8 +4,13 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import ChatPage from '../src/pages/ChatPage.vue'
 import { postForm } from '../src/lib/api.js'
 import { createWakeWord } from '../src/lib/wakeword.js'
+import { playWakeAck, stopPrompt } from '../src/lib/voiceprompts.js'
 import { subscribe, wsSend } from '../src/lib/ws.js'
 
+vi.mock('../src/lib/voiceprompts.js', async importOriginal => ({
+  ...await importOriginal(),
+  playWakeAck: vi.fn(), prefetchWakeAck: vi.fn(), stopPrompt: vi.fn(),
+}))
 vi.mock('../src/lib/ttsLocal.js', () => ({ probeLocal: vi.fn(), synthLocal: vi.fn() }))
 vi.mock('../src/lib/api.js', () => ({ get: async () => ({}), postForm: vi.fn(), put: vi.fn(), del: vi.fn(), postRaw: vi.fn() }))
 vi.mock('../src/lib/ws.js', () => ({ subscribe: vi.fn(), wsSend: vi.fn(), wsStatus: ref('connected') }))
@@ -38,6 +43,7 @@ beforeEach(async () => {
   localStorage.clear()
   recordings.length = 0
   level = 0
+  playWakeAck.mockImplementation(started => { started(); return Promise.resolve(true) })
   stopTrack = vi.fn()
   stream = { getTracks: () => [{ stop: stopTrack }] }
   vi.stubGlobal('MediaRecorder', Recorder)
@@ -85,7 +91,8 @@ it('captures immediately on detection, reuses the wake stream and sends a short 
   await enableWake()
   detect()
   expect(recordings[0].stream).toBe(listener.stream)
-  expect(listener.chime).toHaveBeenCalledOnce()
+  expect(playWakeAck).toHaveBeenCalledOnce()
+  expect(listener.chime).not.toHaveBeenCalled()
   detect()
   expect(recordings).toHaveLength(1)
   await speakThenPause()
@@ -95,9 +102,12 @@ it('captures immediately on detection, reuses the wake stream and sends a short 
   expect(stopTrack).not.toHaveBeenCalled()
 })
 
-it('discards a ready tone and a silent wake window', async () => {
+it('uses the brief ready tone when speech playback is unavailable', async () => {
+  playWakeAck.mockResolvedValue(false)
   await enableWake()
   detect()
+  await flushPromises()
+  expect(listener.chime).toHaveBeenCalledOnce()
   level = 0.09
   await vi.advanceTimersByTimeAsync(75)
   level = 0
@@ -136,4 +146,51 @@ it('dismisses in-flight wake transcription without sending its late response', a
   await flushPromises()
   expect(wsSend).not.toHaveBeenCalled()
   expect(wrapper.find('.handsfree-overlay').exists()).toBe(false)
+})
+
+it('interrupts acknowledgment playback on speech onset, preserving the command in the same recording', async () => {
+  postForm.mockResolvedValue({ text: 'I’m listening. Open my chat.' })
+  let finish
+  playWakeAck.mockImplementation(started => {
+    expect(recordings[0].state).toBe('recording')
+    started()
+    return new Promise(resolve => { finish = resolve })
+  })
+  await enableWake()
+  detect()
+  stopPrompt.mockClear()
+  level = 0.02
+  await vi.advanceTimersByTimeAsync(150)
+  expect(stopPrompt).toHaveBeenCalledOnce()
+  expect(recordings[0].state).toBe('recording')
+  finish(true)
+  level = 0
+  await vi.advanceTimersByTimeAsync(1500)
+  expect(wsSend).toHaveBeenCalledWith(expect.objectContaining({ task: 'Open my chat.' }))
+})
+
+it.each(['I am listening!', 'I’m…', 'Listening.'])('discards acknowledgment echo: %s', async text => {
+  postForm.mockResolvedValue({ text })
+  await enableWake()
+  detect()
+  await speakThenPause()
+  expect(postForm).toHaveBeenCalledOnce()
+  expect(wsSend).not.toHaveBeenCalled()
+})
+
+it('preserves a user repeating the same words after playback has ended', async () => {
+  postForm.mockResolvedValue({ text: "I'm listening." })
+  await enableWake()
+  detect()
+  await vi.advanceTimersByTimeAsync(600)
+  await speakThenPause()
+  expect(wsSend).toHaveBeenCalledWith(expect.objectContaining({ task: "I'm listening." }))
+})
+
+it('keeps the acknowledgment words when they are part of the user’s sentence', async () => {
+  postForm.mockResolvedValue({ text: "I'm listening to music." })
+  await enableWake()
+  detect()
+  await speakThenPause()
+  expect(wsSend).toHaveBeenCalledWith(expect.objectContaining({ task: "I'm listening to music." }))
 })
