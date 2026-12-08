@@ -20,9 +20,8 @@ async function handleLogin() {
       headers: { Authorization: `Bearer ${masterKey.value}` },
     })
 
-    if (r.status === 401) {
-      toast('Invalid Master Key', false)
-      loading.value = false
+    if (!r.ok) {
+      toast(r.status === 401 ? 'Invalid master key' : 'Could not reach the workspace. Try again.', false)
       return
     }
 
@@ -37,75 +36,58 @@ async function handleLogin() {
 </script>
 
 <template>
-  <div class="login-page">
-    <div class="login-card">
-      <div class="login-header">
-        <img
-          src="/favicon.png"
-          alt="Axon"
-          class="login-logo"
-        >
-        <h1>AXON</h1>
-        <p>Secure access to your agent workspace</p>
-      </div>
-
-      <form
-        class="login-form"
-        @submit.prevent="handleLogin"
-      >
-        <div class="form-field">
-          <label>Master Access Key</label>
-          <input
-            v-model="masterKey"
-            type="password"
-            placeholder="Paste your master key"
-            required
-            autofocus
+  <main class="login-page">
+    <div class="login-spread">
+      <div class="login-art">
+        <div class="login-brand">
+          <img
+            src="/favicon.png"
+            width="36"
+            height="36"
+            alt=""
           >
+          <span>Axon</span>
         </div>
-
-        <button
-          type="submit"
-          class="btn btn-save login-btn"
-          :disabled="loading"
-        >
-          {{ loading ? 'Authenticating...' : 'Enter Dashboard' }}
-        </button>
-      </form>
-
-      <div class="login-footer">
-        <p>Refer to your <code>.env</code> file for <code>AXON_MASTER_KEY</code></p>
       </div>
+      <section
+        class="login-card"
+        aria-labelledby="login-heading"
+      >
+        <h1 id="login-heading">
+          Open your workspace
+        </h1>
+        <form
+          class="login-form"
+          @submit.prevent="handleLogin"
+        >
+          <div class="form-field">
+            <label for="master-key">Master access key</label>
+            <input
+              id="master-key"
+              v-model="masterKey"
+              type="password"
+              placeholder="Enter your master key"
+              autocomplete="current-password"
+              aria-describedby="master-key-help"
+              required
+              autofocus
+            >
+          </div>
+          <button
+            type="submit"
+            class="btn btn-save login-btn"
+            :disabled="loading"
+          >
+            {{ loading ? 'Signing in…' : 'Sign in' }}
+          </button>
+          <p
+            id="master-key-help"
+            class="login-help"
+          >
+            Use the <code>AXON_MASTER_KEY</code> from your agent’s <code>.env</code> file.
+          </p>
+        </form>
+      </section>
     </div>
-  </div>
+  </main>
 </template>
-
-<style scoped>
-/* Login-page specifics that aren't part of the global token system. The page
-   chrome (.login-page, .login-card, .login-header, .login-form, .login-btn,
-   .login-footer) is styled globally in style.css so the dark theme is
-   consistent. Only the logo sizing and fade-in animation live here. */
-.login-logo {
-  width: 64px;
-  height: 64px;
-  margin: 0 auto 16px;
-  border-radius: var(--r-lg);
-  border: 1px solid var(--border);
-}
-
-.login-card {
-  animation: fadeIn 0.5s ease-out;
-}
-
-@keyframes fadeIn {
-  from {
-    opacity: 0;
-    transform: translateY(20px);
-  }
-
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-</style>

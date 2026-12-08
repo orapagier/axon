@@ -237,7 +237,7 @@ function fullTime(ts) {
   padding: 0 4px;
   border-radius: 999px;
   background: var(--red);
-  color: #2a0d10;
+  color: var(--bg-card);
   font-size: 0.62rem;
   font-weight: 700;
   line-height: 16px;

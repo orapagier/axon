@@ -195,7 +195,7 @@ onMounted(load)
   <div class="page-wrap tasks-page">
     <div class="page-toolbar">
       <p class="page-readout">
-        <span class="readout-em">{{ jobs.length }}</span> jobs
+        <span class="readout-em">{{ jobs.length }}</span> {{ jobs.length === 1 ? 'job' : 'jobs' }}
         · <span class="readout-em">{{ activeCount }}</span> active
         <template v-if="pausedCount">
           · {{ pausedCount }} paused
@@ -558,22 +558,6 @@ onMounted(load)
   flex-shrink: 0;
 }
 
-.row-action {
-  opacity: 0.25;
-  transition: opacity 0.15s var(--ease-out);
-}
-
-.job-row:hover .row-action,
-.row-action:focus-visible {
-  opacity: 1;
-}
-
-@media (hover: none) {
-  .row-action {
-    opacity: 1;
-  }
-}
-
 /* ── Schedule + task readouts ─────────────────────────────────────────────── */
 .job-schedule {
   display: flex;
@@ -689,8 +673,10 @@ onMounted(load)
     grid-column: auto;
   }
 
+  .job-row .row-line { flex-direction: column; align-items: stretch; }
   .job-actions {
     flex-wrap: wrap;
+    margin: 5px 0;
   }
 }
 </style>

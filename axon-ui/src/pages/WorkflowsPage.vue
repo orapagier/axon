@@ -3047,7 +3047,11 @@ onUnmounted(() => {
                     v-for="nt in filteredNodeTypes"
                     :key="nt.name"
                     class="palette-btn"
+                    role="button"
+                    tabindex="0"
                     draggable="true"
+                    @keydown.enter.prevent="addNodeFromPalette(nt.name)"
+                    @keydown.space.prevent="addNodeFromPalette(nt.name)"
                     @dragstart="onPaletteDragStart($event, nt.name)"
                     @mousedown="addNodeFromPalette(nt.name)"
                   >
@@ -3329,16 +3333,13 @@ onUnmounted(() => {
         v-else
         class="workflow-empty-state"
       >
-        <div class="empty-icon">
-          📂
-        </div>
-        <h3>Select a workflow to start editing</h3>
-        <p>Or create a new one using the button in the sidebar.</p>
+        <h1>Build a workflow</h1>
+        <p>Connect triggers and actions on the canvas to automate a task.</p>
         <button
           class="btn btn-primary"
           @click="createNew"
         >
-          Create New Workflow
+          Create workflow
         </button>
       </div>
     </main>
@@ -3971,15 +3972,15 @@ onUnmounted(() => {
 }
 
 .btn-primary {
-  background: linear-gradient(135deg, #6c5ce7 0%, #a29bfe 100%);
-  border: none;
-  color: #fff;
+  background: var(--accent);
+  color: var(--bg);
+  border-color: transparent;
 }
 
 .btn-success {
-  background: linear-gradient(135deg, #00b894 0%, #55efc4 100%);
-  border: none;
-  color: #fff;
+  background: var(--greenDim);
+  color: var(--green);
+  border-color: var(--green);
 }
 
 .btn-ghost {
@@ -4287,12 +4288,9 @@ onUnmounted(() => {
   }
 }
 
-/* Minimalist workflow refresh */
+/* Workflow navigation and editing surfaces. */
 .workflow-explorer {
-  background:
-    radial-gradient(circle at top left, rgba(213, 229, 183, 0.08), transparent 20%),
-    radial-gradient(circle at top right, rgba(183, 204, 199, 0.08), transparent 18%),
-    linear-gradient(180deg, #0c1111 0%, #121717 100%);
+  background: var(--canvas-bg);
 }
 
 .workflow-sidebar {
@@ -4363,19 +4361,16 @@ onUnmounted(() => {
 
 .wf-meta,
 .empty-sidebar {
-  color: #97a59f;
+  color: var(--muted);
 }
 
 .workflow-toolbar {
-  min-height: 40px;
-  padding: 4px 12px;
+  min-height: 50px;
+  padding: 8px 12px;
   position: relative;
   z-index: 80;
-  background:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.035), transparent 55%),
-    rgba(12, 16, 16, 0.76);
-  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
-  backdrop-filter: blur(20px);
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
 }
 
 .toolbar-left {
@@ -4415,7 +4410,7 @@ onUnmounted(() => {
 
 .workflow-menu-trigger-icon {
   flex-shrink: 0;
-  color: #97a59f;
+  color: var(--muted);
   font-weight: 700;
 }
 
@@ -4447,7 +4442,7 @@ onUnmounted(() => {
   font-weight: 700;
   letter-spacing: 0.14em;
   text-transform: uppercase;
-  color: #97a59f;
+  color: var(--muted);
 }
 
 .workflow-menu-search {
@@ -4504,7 +4499,7 @@ onUnmounted(() => {
 .workflow-menu-meta,
 .workflow-menu-empty {
   font-size: 0.72rem;
-  color: #97a59f;
+  color: var(--muted);
 }
 
 .workflow-menu-empty {
@@ -4572,7 +4567,7 @@ onUnmounted(() => {
 .node-picker-trigger {
   width: 40px;
   height: 40px;
-  background: linear-gradient(180deg, #f7f4ee, #e8e0d3);
+  background: var(--accent);
   color: #0f1412;
   border: 1px solid rgba(255, 255, 255, 0.14);
   box-shadow: 0 18px 36px rgba(0, 0, 0, 0.24);
@@ -4587,14 +4582,13 @@ onUnmounted(() => {
   padding: 8px 6px;
   border-radius: 18px;
   background:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.05), rgba(255, 255, 255, 0.015)),
-    rgba(13, 18, 18, 0.94);
+    var(--bg-card);
   border: 1px solid rgba(255, 255, 255, 0.08);
   box-shadow: 0 30px 60px rgba(0, 0, 0, 0.35);
 }
 
 .palette-label {
-  color: #97a59f;
+  color: var(--muted);
 }
 
 .palette-search-input {
@@ -4621,8 +4615,7 @@ onUnmounted(() => {
 .node-context-menu {
   border-radius: 18px;
   background:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.05), rgba(255, 255, 255, 0.015)),
-    rgba(12, 16, 16, 0.94);
+    var(--bg-card);
   border: 1px solid rgba(255, 255, 255, 0.08);
   box-shadow: 0 28px 60px rgba(0, 0, 0, 0.34);
 }
@@ -4644,7 +4637,7 @@ onUnmounted(() => {
   font-size: 10px;
   font-weight: 700;
   letter-spacing: 0.08em;
-  color: #97a59f;
+  color: var(--muted);
 }
 
 .history-item {
@@ -4655,7 +4648,7 @@ onUnmounted(() => {
 
 .h-meta,
 .h-node-name {
-  color: #97a59f;
+  color: var(--muted);
 }
 
 .h-node-out {
@@ -4665,7 +4658,10 @@ onUnmounted(() => {
 }
 
 .workflow-empty-state {
+  padding: 28px;
   gap: 14px;
+  text-align: center;
+  background: radial-gradient(circle, rgb(190 215 192 / 17%) 1px, transparent 1.4px) center / 22px 22px;
 }
 
 .empty-icon {
@@ -4686,15 +4682,16 @@ onUnmounted(() => {
   filter: none;
 }
 
-.workflow-empty-state h3 {
-  font-size: 1.2rem;
+.workflow-empty-state h1 {
+  font-size: clamp(2rem, 4vw, 3.5rem);
+  font-weight: 520;
   line-height: 1.05;
   letter-spacing: -0.04em;
 }
 
 .workflow-empty-state p {
   max-width: 360px;
-  color: #97a59f;
+  color: var(--muted);
   line-height: 1.5;
 }
 
@@ -4734,7 +4731,7 @@ onUnmounted(() => {
   font-weight: 600;
   letter-spacing: 0.03em;
   text-transform: uppercase;
-  color: #97a59f;
+  color: var(--muted);
 }
 .wf-settings-inactive-hint {
   margin-top: -4px;
@@ -4743,7 +4740,7 @@ onUnmounted(() => {
 .wf-settings-label {
   display: block;
   font-size: 11px;
-  color: #97a59f;
+  color: var(--muted);
   margin-bottom: 4px;
 }
 .wf-settings-select {

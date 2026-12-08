@@ -1186,7 +1186,7 @@ watch(filteredSections, (sections) => {
   margin: 16px 14px;
   border: 1px solid var(--border);
   border-radius: 12px;
-  background: var(--bg-card);
+  background: var(--header-bg);
   box-shadow: var(--edge-sheen);
 }
 
@@ -1358,12 +1358,9 @@ watch(filteredSections, (sections) => {
 }
 
 .docs-section-header {
-  padding: 32px;
-  margin-bottom: 20px;
-  border: 1px solid var(--border);
-  border-radius: 16px;
-  background: linear-gradient(125deg, color-mix(in srgb, var(--accent) 6%, var(--bg-card)), var(--bg-card) 70%);
-  box-shadow: var(--edge-sheen);
+  padding: 0 0 24px;
+  margin-bottom: 28px;
+  border-bottom: 2px solid var(--border);
 }
 
 .docs-section-header h2 {
@@ -1392,19 +1389,15 @@ watch(filteredSections, (sections) => {
   gap: 20px;
 }
 
-/* Each content type occupies a distinct, consistently padded reading card. */
+/* Keep the article on a single reading surface. */
 .docs-section-body > .docs-paragraph,
 .docs-bullet-block,
 .docs-table-block,
 .docs-code-block {
-  --docs-card-padding-x: 32px;
-  --docs-card-padding-y: 28px;
+  --docs-card-padding-x: 0px;
+  --docs-card-padding-y: 8px;
   min-width: 0;
   padding: var(--docs-card-padding-y) var(--docs-card-padding-x);
-  border: 1px solid var(--border);
-  border-radius: 16px;
-  background: var(--bg-card);
-  box-shadow: var(--edge-sheen);
 }
 
 .docs-paragraph, .docs-bullet-block li {
@@ -1421,11 +1414,7 @@ watch(filteredSections, (sections) => {
   line-height: 1.4;
   color: var(--text);
   letter-spacing: -0.025em;
-  margin: calc(-1 * var(--docs-card-padding-y)) calc(-1 * var(--docs-card-padding-x)) 24px;
-  padding: 18px var(--docs-card-padding-x);
-  border-bottom: 1px solid var(--border);
-  border-radius: 15px 15px 0 0;
-  background: var(--surface2);
+  margin: 0 0 12px;
   scroll-margin-top: 32px;
 }
 
@@ -1634,7 +1623,7 @@ watch(filteredSections, (sections) => {
     gap: 14px;
     padding: 12px 20px;
     border-bottom: 1px solid var(--border);
-    background: var(--surface);
+    background: var(--header-bg);
   }
 
   .docs-mobile-nav label {

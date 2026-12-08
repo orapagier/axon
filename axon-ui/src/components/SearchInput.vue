@@ -48,6 +48,7 @@ defineExpose({ focus: () => inputRef.value?.focus() })
       v-model="model"
       type="search"
       class="premium-input"
+      :aria-label="placeholder"
       :placeholder="placeholder"
     >
   </div>

@@ -227,9 +227,9 @@ function onEnter() {
 }
 .ss-input {
   width: 100%;
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  color: #f2f7ff;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  color: var(--text);
   padding: 8px 30px 8px 12px;
   border-radius: 6px;
   font-size: 13px;
@@ -238,9 +238,9 @@ function onEnter() {
   box-sizing: border-box;
 }
 .ss-input:focus {
-  border-color: #6366f1;
-  background: rgba(255, 255, 255, 0.06);
-  box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.15);
+  border-color: var(--accent);
+  background: var(--bg-card);
+  box-shadow: var(--focus-halo);
 }
 .ss-arrow {
   position: absolute;
@@ -248,7 +248,7 @@ function onEnter() {
   top: 50%;
   transform: translateY(-50%);
   font-size: 10px;
-  color: #8b949e;
+  color: var(--muted);
   pointer-events: none;
 }
 /* Position (fixed top/left/width/max-height) is supplied inline by
@@ -257,16 +257,16 @@ function onEnter() {
   position: fixed;
   max-height: 260px;
   overflow-y: auto;
-  background: #1b1b20;
-  border: 1px solid #6366f1;
+  background: var(--bg-card);
+  border: 1px solid var(--accent);
   border-radius: 8px;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+  box-shadow: var(--shadow-lg);
   z-index: 13000;
 }
 .ss-option {
   padding: 8px 12px;
   font-size: 13px;
-  color: #c9d1d9;
+  color: var(--text);
   cursor: pointer;
   transition: background 0.1s;
 }
@@ -278,25 +278,25 @@ function onEnter() {
   margin-top: 4px;
   font-size: 11px;
   line-height: 1.3;
-  color: #9aa4b2;
+  color: var(--muted);
 }
 .ss-option:hover {
-  background: rgba(99, 102, 241, 0.2);
+  background: var(--accentDim);
   color: var(--text);
 }
 .ss-option:hover .ss-option-description,
 .ss-selected .ss-option-description {
-  color: #d6dbe6;
+  color: var(--text);
 }
 .ss-selected {
-  background: rgba(99, 102, 241, 0.4);
+  background: var(--accentDim);
   color: var(--text);
   font-weight: 600;
 }
 .ss-no-results {
   padding: 10px;
   font-size: 12px;
-  color: #8b949e;
+  color: var(--muted);
   text-align: center;
 }
 /* Scrollbar */

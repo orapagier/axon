@@ -353,7 +353,7 @@ onMounted(load)
   <div class="page-wrap models-page">
     <div class="page-toolbar">
       <p class="page-readout">
-        <span class="readout-em">{{ summary.total }}</span> models
+        <span class="readout-em">{{ summary.total }}</span> {{ summary.total === 1 ? 'model' : 'models' }}
         · <span class="readout-em">{{ summary.healthy }}</span> healthy
         <template v-if="summary.rateLimited">
           · {{ summary.rateLimited }} rate limited
@@ -368,12 +368,14 @@ onMounted(load)
       <div class="toolbar-actions">
         <button
           class="btn btn-ghost"
+          :disabled="!models.length"
           @click="enableAll"
         >
           Enable all
         </button>
         <button
           class="btn btn-ghost"
+          :disabled="!models.length"
           @click="disableAll"
         >
           Disable all
@@ -790,22 +792,6 @@ onMounted(load)
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
-}
-
-.row-action {
-  opacity: 0.25;
-  transition: opacity 0.15s var(--ease-out);
-}
-
-.model-row:hover .row-action,
-.row-action:focus-visible {
-  opacity: 1;
-}
-
-@media (hover: none) {
-  .row-action {
-    opacity: 1;
-  }
 }
 
 /* ── Meta line ────────────────────────────────────────────────────────────── */

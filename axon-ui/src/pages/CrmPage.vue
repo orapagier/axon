@@ -1498,8 +1498,7 @@ onMounted(loadDashboard)
 .panel-empty {
   padding: 32px 16px;
   text-align: center;
-  font-family: var(--font-mono);
-  font-size: 0.7rem;
+  font-size: .86rem;
   color: var(--muted);
 }
 
@@ -1507,30 +1506,30 @@ onMounted(loadDashboard)
 .stat-tiles {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 14px;
-  margin-bottom: 14px;
+  gap: 1px;
+  margin-bottom: 20px;
+  background: var(--border);
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  overflow: hidden;
 }
 
 .stat-tile {
-  padding: 14px 16px;
+  padding: 20px;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
 }
 
 .stat-value {
-  font-family: var(--font-display);
-  font-size: 1.5rem;
-  font-weight: 700;
-  line-height: 1.1;
-  letter-spacing: -0.01em;
-  color: var(--text);
+  font: 550 clamp(1.8rem, 3vw, 2.6rem)/1 var(--font-display);
+  letter-spacing: -.055em;
+  color: var(--accent);
 }
 
 .stat-label {
-  margin-top: 4px;
-  font-family: var(--font-mono);
-  font-size: 0.62rem;
-  font-weight: 500;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+  margin-top: 7px;
+  font-size: .84rem;
   color: var(--muted);
 }
 
@@ -1841,8 +1840,7 @@ onMounted(loadDashboard)
 .drawer-empty {
   padding: 32px 16px;
   text-align: center;
-  font-family: var(--font-mono);
-  font-size: 0.7rem;
+  font-size: .86rem;
   color: var(--muted);
 }
 

@@ -343,17 +343,12 @@ onUnmounted(() => {
 
 .svc-group-title {
   margin: 0;
-  font-family: var(--font-display);
-  font-size: 0.7rem;
-  font-weight: 600;
-  letter-spacing: 0.16em;
-  text-transform: uppercase;
-  color: color-mix(in srgb, var(--text) 78%, transparent);
+  font: 600 1.12rem var(--font-display);
+  letter-spacing: -.03em;
 }
 
 .svc-group-count {
-  font-family: var(--font-mono);
-  font-size: 0.64rem;
+  font-size: .79rem;
   color: var(--muted);
 }
 
@@ -368,7 +363,7 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 12px 14px;
+  padding: 16px;
   background: var(--bg-card);
   border: 1px solid var(--border);
   border-radius: var(--r-lg);
@@ -556,7 +551,7 @@ onUnmounted(() => {
 
 .mform-field label {
   font-family: var(--font-mono);
-  font-size: 0.64rem;
+  font-size: 0.76rem;
   letter-spacing: 0.06em;
   text-transform: uppercase;
   color: var(--muted);

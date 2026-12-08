@@ -324,15 +324,15 @@ const summary = computed(() => {
 }
 .rec-label {
   font-size: 12px;
-  color: #9aa4b2;
+  color: var(--muted);
   white-space: nowrap;
 }
 .rec-select,
 .rec-number,
 .rec-textarea {
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  color: #f2f7ff;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  color: var(--text);
   padding: 8px 10px;
   border-radius: 6px;
   font-size: 13px;
@@ -343,8 +343,8 @@ const summary = computed(() => {
 .rec-select:focus,
 .rec-number:focus,
 .rec-textarea:focus {
-  border-color: #6366f1;
-  box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.15);
+  border-color: var(--accent);
+  box-shadow: var(--focus-halo);
 }
 .rec-select {
   min-width: 0;
@@ -367,27 +367,27 @@ const summary = computed(() => {
   min-width: 38px;
   padding: 6px 0;
   border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(255, 255, 255, 0.04);
-  color: #9aa4b2;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--muted);
   font-size: 11px;
   cursor: pointer;
   transition: all 0.12s;
 }
 .rec-day:hover {
   border-color: rgba(99, 102, 241, 0.6);
-  color: #f2f7ff;
+  color: var(--text);
 }
 .rec-day-on {
-  background: rgba(99, 102, 241, 0.35);
-  border-color: #6366f1;
-  color: #f2f7ff;
+  background: var(--accentDim);
+  border-color: var(--accent);
+  color: var(--text);
   font-weight: 600;
 }
 .rec-summary {
   font-size: 11px;
   line-height: 1.4;
-  color: #9aa4b2;
+  color: var(--muted);
   font-style: italic;
 }
 </style>

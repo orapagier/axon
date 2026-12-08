@@ -340,7 +340,10 @@ fn plain_text_for_speech(md: &str) -> String {
     static TZ_ABBR: Lazy<Regex> = Lazy::new(|| {
         Regex::new(r"\((?:UTC|GMT|[PMCE][SD]T|BST|CET|CEST|EET|IST|JST|PHT|AEST)\)").unwrap()
     });
-    static BULLET: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?m)^[ \t]*[-+*][ \t]+").unwrap());
+    static BULLET: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"^[ \t]*(?:[-+*•]|\d{1,3}[.)])[ \t]+(.*)$").unwrap());
+    static SENTENCE_END: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r#"[.!?:;,…][)\]"'”’]*$"#).unwrap());
     static WS: Lazy<Regex> = Lazy::new(|| Regex::new(r"\s+").unwrap());
 
     let s = FENCED.replace_all(md, " Code block omitted. ");
@@ -354,11 +357,37 @@ fn plain_text_for_speech(md: &str) -> String {
     let s = EMAIL.replace_all(&s, " ");
     let s = URL.replace_all(&s, " ");
     let s = HEADING.replace_all(&s, "");
-    let s = BULLET.replace_all(&s, "");
     let s = TZ_OFFSET.replace_all(&s, " ");
     let s = TZ_ABBR.replace_all(&s, " ");
+    // List items are separate spoken sentences. Drop the marker and add a
+    // stop when the model omitted one, so the voice pauses and drops its
+    // pitch between items instead of running them together. Runs after the
+    // email/URL sweeps so a removed trailing address can't leave a stray stop.
+    let s = s
+        .split('\n')
+        .map(|line| match BULLET.captures(line) {
+            Some(caps) => {
+                let item = caps.get(1).map_or("", |m| m.as_str()).trim();
+                if item.is_empty() || SENTENCE_END.is_match(item) {
+                    item.to_string()
+                } else {
+                    format!("{item}.")
+                }
+            }
+            None => line.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
     let s: String = s.chars().filter(|c| !is_speech_noise_char(*c)).collect();
-    WS.replace_all(&s, " ").trim().to_string()
+    let s = WS.replace_all(&s, " ").trim().to_string();
+    // A fragment with no sentence ending makes VITS/Piper run into the next
+    // chunk; give it a full stop. Idempotent, so already-punctuated prose and
+    // the dashboard's normalized text pass through unchanged.
+    if s.is_empty() || SENTENCE_END.is_match(&s) {
+        s
+    } else {
+        format!("{s}.")
+    }
 }
 
 /// Characters dropped before synthesis: leftover markdown emphasis/quote
@@ -1691,20 +1720,20 @@ mod tests {
         );
         assert_eq!(
             plain_text_for_speech("# Heading\n\n- item one\n- item two"),
-            "Heading item one item two"
+            "Heading item one. item two."
         );
         assert_eq!(
             plain_text_for_speech("Before\n```rust\nlet x = 1;\n```\nAfter"),
-            "Before Code block omitted. After"
+            "Before Code block omitted. After."
         );
         // An unclosed fence (streamed chunk cut mid-block) loses the backticks.
         assert_eq!(
             plain_text_for_speech("Look:\n```python\nprint('hi')"),
-            "Look: python print('hi')"
+            "Look: python print('hi')."
         );
         assert_eq!(
             plain_text_for_speech("![alt text](img.png) caption"),
-            "caption"
+            "caption."
         );
         // Plain prose — including dashboard-prestripped text — is untouched.
         assert_eq!(
@@ -1722,38 +1751,54 @@ mod tests {
             plain_text_for_speech(
                 "From \"Curiosity Stream\" <no-reply@hello.curiositystream.com> with the subject"
             ),
-            "From \"Curiosity Stream\" with the subject"
+            "From \"Curiosity Stream\" with the subject."
         );
         // Bare email addresses are dropped too.
         assert_eq!(
             plain_text_for_speech("Reply to alice.smith@example.co.uk today"),
-            "Reply to today"
+            "Reply to today."
         );
         // Bare URLs are dropped (markdown links keep their visible text, tested above).
         assert_eq!(
             plain_text_for_speech("Open https://example.com/very/long/path now"),
-            "Open now"
+            "Open now."
         );
         // Emoji and pictographs are stripped, surrounding words kept.
-        assert_eq!(plain_text_for_speech("Deal 🍿 today ✅"), "Deal today");
+        assert_eq!(plain_text_for_speech("Deal 🍿 today ✅"), "Deal today.");
         assert_eq!(
             plain_text_for_speech("Verified 📞 supplier"),
-            "Verified supplier"
+            "Verified supplier."
         );
         // RFC-2822 timezone tail goes; the human-readable date is untouched.
         assert_eq!(
             plain_text_for_speech("on Sun, 19 Jul 2026 15:40:19 +0000 (PDT)"),
-            "on Sun, 19 Jul 2026 15:40:19"
+            "on Sun, 19 Jul 2026 15:40:19."
         );
         // A real acronym in parentheses is NOT mistaken for a timezone.
         assert_eq!(
             plain_text_for_speech("A report from (NASA) today"),
-            "A report from (NASA) today"
+            "A report from (NASA) today."
         );
-        // List bullets are dropped.
+        // List bullets are dropped, but each item gets a sentence ending so a
+        // voice pauses between them instead of reading one run-on.
         assert_eq!(
             plain_text_for_speech("- item one\n- item two"),
-            "item one item two"
+            "item one. item two."
+        );
+        assert_eq!(
+            plain_text_for_speech("- An IP address in China"),
+            "An IP address in China."
+        );
+        // Already-punctuated items don't get a second stop.
+        assert_eq!(
+            plain_text_for_speech("- One.\n- Two?"),
+            "One. Two?"
+        );
+        // A trailing address is removed before the stop is added, so the
+        // item doesn't end in a stray period after a blank.
+        assert_eq!(
+            plain_text_for_speech("- Contact alice@example.com"),
+            "Contact."
         );
     }
 

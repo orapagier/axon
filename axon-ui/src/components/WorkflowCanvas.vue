@@ -853,7 +853,7 @@ defineExpose({
   width: 100%;
   height: 100%;
   min-height: 0;
-  background: #0f1117;
+  background: var(--canvas-bg);
   position: relative;
   outline: none;
 }
@@ -894,7 +894,7 @@ defineExpose({
 }
 
 :deep(.vue-flow__minimap) {
-  background: rgba(15, 17, 23, 0.9) !important;
+  background: var(--bg) !important;
   backdrop-filter: blur(10px);
   border: 1px solid rgba(255, 255, 255, 0.1) !important;
   border-radius: 10px;

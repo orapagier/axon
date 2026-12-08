@@ -121,6 +121,8 @@ onMounted(() => {
               class="row-line run-line"
               role="button"
               tabindex="0"
+              :aria-expanded="expandedRuns.has(r.id)"
+              @keydown.space.prevent="toggleRun(r.id)"
               @click="toggleRun(r.id)"
               @keydown.enter="toggleRun(r.id)"
             >
@@ -360,8 +362,7 @@ onMounted(() => {
 .panel-empty {
   padding: 32px 16px;
   text-align: center;
-  font-family: var(--font-mono);
-  font-size: 0.7rem;
+  font-size: .86rem;
   color: var(--muted);
 }
 
@@ -561,22 +562,6 @@ onMounted(() => {
   overflow-wrap: anywhere;
 }
 
-.row-action {
-  opacity: 0.25;
-  transition: opacity 0.15s var(--ease-out);
-}
-
-.memory-row:hover .row-action,
-.row-action:focus-visible {
-  opacity: 1;
-}
-
-@media (hover: none) {
-  .row-action {
-    opacity: 1;
-  }
-}
-
 .memory-readout {
   display: flex;
   align-items: center;
@@ -595,7 +580,12 @@ onMounted(() => {
 
 @media (max-width: 960px) {
   .memory-grid {
-    grid-template-columns: 1fr;
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
   }
+
+  .memory-grid .panel { flex: 0 0 auto; }
+  .memory-grid .row-list { overflow: visible; }
 }
 </style>

@@ -135,7 +135,8 @@ onMounted(load)
           <span>Upload file</span>
           <input
             type="file"
-            hidden
+            class="upload-input"
+            aria-label="Upload file"
             @change="upload"
           >
         </label>
@@ -313,6 +314,17 @@ onMounted(load)
 </template>
 
 <style scoped>
+.file-upload-label { position: relative; }
+.upload-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+.file-upload-label:focus-within { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+
 .files-page {
   height: 100%;
   min-height: 0;
@@ -360,8 +372,7 @@ onMounted(load)
 .panel-empty {
   padding: 32px 16px;
   text-align: center;
-  font-family: var(--font-mono);
-  font-size: 0.7rem;
+  font-size: .86rem;
   color: var(--muted);
 }
 
@@ -392,22 +403,6 @@ onMounted(load)
   flex-shrink: 0;
 }
 
-.row-action {
-  opacity: 0.25;
-  transition: opacity 0.15s var(--ease-out);
-}
-
-.file-row:hover .row-action,
-.row-action:focus-visible {
-  opacity: 1;
-}
-
-@media (hover: none) {
-  .row-action {
-    opacity: 1;
-  }
-}
-
 .file-readout {
   margin: 6px 0 0;
   font-family: var(--font-mono);
@@ -421,7 +416,12 @@ onMounted(load)
 
 @media (max-width: 960px) {
   .files-grid {
-    grid-template-columns: 1fr;
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
   }
+
+  .files-grid .panel { flex: 0 0 auto; }
+  .files-grid .row-list { overflow: visible; }
 }
 </style>

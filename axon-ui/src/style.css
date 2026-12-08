@@ -1,8 +1,4 @@
-/* AXON · Orbit design system
-   Quiet graphite surfaces, ice-blue interaction accents and a 4px spacing scale.
-   Shared tokens keep page controls and shell chrome consistent. Glass is limited
-   to shell chrome and overlays; content surfaces stay crisp and inexpensive to
-   render. Motion and transparency preferences are honored at the end. */
+/* Shared dashboard type, surfaces, controls and responsive layouts. */
 
 /* ── Reset ────────────────────────────────────────────────────────────────── */
 *,
@@ -62,125 +58,78 @@
     src: url('/fonts/ibm-plex-mono-normal-600.woff2') format('woff2');
 }
 
-/* ════════════════════════════════════════════════════════════════════════════
-   THEME TOKENS · single source of truth
-   ----------------------------------------------------------------------------
-   Dim graphite workspace, soft-ink type, hairlines. Mid-dark (not void black,
-   not paper white) so long sessions are easy on the eyes.
-   ════════════════════════════════════════════════════════════════════════════ */
 :root {
     color-scheme: dark;
+    --canvas-bg: #18382f;
+    --bg: var(--canvas-bg);
+    --header-bg: #102820;
+    --bg-card: #213f34;
+    --surface: #1c392f;
+    --surface2: #2a4b3d;
+    --surface-muted-strong: #305241;
+    --border: #446354;
+    --text: #dee9dc;
+    --muted: #b0c3b5;
+    --accent: #cce3a4;
+    --accentDim: #344f3a;
+    --accent-glow: #338e6a;
+    --focus-ring: #d7e8ac;
+    --focus-halo: 0 0 0 3px color-mix(in srgb, var(--accent) 30%, transparent);
+    --green: #9ad5af;
+    --greenDim: #224b36;
+    --red: #f3aaaa;
+    --redDim: #492d31;
+    --yellow: #e5c57f;
+    --yellowDim: #483c25;
+    --teal: #94d3c3;
+    --blue: #a6c9ee;
+    --purple: #cdb7e6;
 
-    /* Core surfaces & text — deep cool graphite */
-    --bg: #0b0e14;
-    --bg-card: #141922;
-    --surface: #10141c;
-    --surface2: #1c2330;
-    --border: rgba(165, 185, 215, 0.12);
-    --text: #e6ebf5;
-    --muted: #939fb2;
-
-    /* Accent & semantic palette — one electric blue accent + cyan glow + lab semantics */
-    --accent: #8acbff;
-    --accentDim: rgba(138, 203, 255, 0.12);
-    --accent-glow: #22d3ee;
-    /* Keyboard focus. One definition, consumed by the global :focus-visible
-       rule and by every component that paints its own ring, so the halo can
-       never drift between them. Cyan rather than the blue accent: the ring has
-       to stay legible on top of accent-tinted surfaces (.nav-item.active,
-       .btn-primary) where a blue ring would sink into the background. */
-    --focus-ring: var(--accent-glow);
-    --focus-halo: 0 0 0 3px color-mix(in srgb, var(--accent) 35%, transparent);
-    --green: #4cc98a;
-    --greenDim: #17352a;
-    --red: #e8808f;
-    --redDim: #3d2026;
-    --yellow: #d9ac55;
-    --yellowDim: #3a2f16;
-    --teal: #5fb3dd;
-    --blue: #6ea3ef;
-    --purple: #948ceb;
-
-    /* Type roles: display (Space Grotesk) · body (Instrument Sans) · data (Plex Mono) */
-    --font-display: 'Space Grotesk', 'Segoe UI', sans-serif;
+    --font-display: 'Instrument Sans', 'Segoe UI', sans-serif;
     --font-body: 'Instrument Sans', -apple-system, 'Segoe UI', sans-serif;
-    --font-mono: 'IBM Plex Mono', Consolas, 'SFMono-Regular', monospace;
-
-    /* Radius scale — soft enough to read as poured glass, tight enough that
-       dense data rows never look like toys. Deliberately not pill. */
-    --r-sm: 7px;
-    --r-md: 11px;
-    --r-lg: 16px;
-
-    /* Easing — one pair, used everywhere. --ease-out decelerates hard at the
-       end (the "settles into place" feel); --ease-fluid overshoots nothing but
-       starts faster, for travel over distance (drawers, page transitions). */
+    --font-mono: 'IBM Plex Mono', Consolas, monospace;
+    --r-sm: 5px;
+    --r-md: 8px;
+    --r-lg: 12px;
     --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
     --ease-fluid: cubic-bezier(0.32, 0.72, 0, 1);
 
-    /* Button sizing — single source of truth. Every button derives from these.
-       Compact variants keep dense tables usable without shrinking primary actions. */
-    --btn-h: 36px;
+    --btn-h: 38px;
     --btn-px: 14px;
-    --btn-radius: 9px;
-    --btn-fs: 0.8rem;
+    --btn-radius: 7px;
+    --btn-fs: 0.84rem;
     --btn-gap: 6px;
     --btn-sm-h: 32px;
     --btn-sm-px: 10px;
-    --btn-sm-fs: 0.76rem;
+    --btn-sm-fs: 0.78rem;
     --btn-sm-radius: var(--btn-radius);
     --btn-xs-h: 28px;
     --btn-xs-px: 9px;
-    --btn-xs-fs: 0.72rem;
+    --btn-xs-fs: 0.75rem;
     --btn-xs-radius: var(--btn-radius);
-
-    /* Search field sizing */
     --search-h: 38px;
-    --search-fs: 0.84rem;
+    --search-fs: 0.86rem;
     --search-max-w: 420px;
-
-    /* Layout, shadows */
-    --sidebar-w: 240px;
+    --sidebar-w: 214px;
     --space-1: 4px;
     --space-2: 8px;
     --space-3: 12px;
     --space-4: 16px;
     --space-5: 24px;
     --space-6: 32px;
-    --page-gutter: clamp(20px, 2.6vw, 40px);
-    /* Two-part shadows: a tight contact shadow that anchors the surface to
-       what is under it, plus a wide ambient one that gives it height. A single
-       shadow can do one or the other, never both. */
-    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35), 0 8px 24px -10px rgba(0, 0, 0, 0.55);
-    --shadow-lg: 0 2px 6px rgba(0, 0, 0, 0.4), 0 32px 70px -20px rgba(0, 0, 0, 0.62);
+    --page-gutter: clamp(20px, 3vw, 48px);
+    --shadow-sm: 0 2px 6px -3px rgb(5 18 12 / 36%);
+    --shadow-lg: 0 18px 58px -18px rgb(5 18 12 / 55%);
+    --glass-bg: var(--bg-card);
+    --glass-border: var(--border);
+    --glass-filter: none;
+    --glass-highlight: inset 0 0 transparent;
+    --edge-sheen: inset 0 0 transparent;
+    --well-shade: inset 0 0 transparent;
 
-    /* ── Glass system · one source of truth for frosted surfaces ─────────
-       Consumed by .shell-topbar, .sidebar, .mobile-tabbar, .panel, .modal.
-       The body's ambient glow (see body {}) gives these surfaces something
-       to refract; inputs/buttons/.card stay solid for text crispness. */
-    --glass-bg: color-mix(in srgb, var(--bg-card) 90%, transparent);
-    --glass-border: rgba(178, 206, 255, 0.12);
-    --glass-blur: 16px;
-    /* saturate() is the whole trick: without it a blurred backdrop desaturates
-       into grey fog. brightness() lifts it back off the near-black ground. */
-    --glass-filter: blur(var(--glass-blur)) saturate(115%);
-    --glass-highlight:
-        inset 0 1px 0 rgba(255, 255, 255, 0.08),
-        inset 0 -1px 0 rgba(0, 0, 0, 0.28);
-
-    /* Opaque members of the same material family. Raised things (buttons,
-       cards) catch a lit top edge; recessed things (inputs) sink instead. */
-    --edge-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.06);
-    --well-shade: inset 0 1px 2px rgba(0, 0, 0, 0.28);
-
-    /* ── Canvas / workflow-editor node system ────────────────────────────
-       Self-contained palette used only by the workflow canvas components
-       (see src/components/canvas/*). Re-declared to darker values inside
-       #page-workflows below for the "instrument well". */
     --canvas-node-width: 100px;
     --canvas-node-height: 100px;
     --canvas-node-border-width: 2px;
-    --canvas-bg: #0f1117;
     --canvas-dots: rgba(255, 255, 255, 0.06);
     --canvas-edge-color: rgba(180, 180, 180, 0.5);
     --canvas-edge-color-hover: rgba(220, 220, 220, 0.7);
@@ -291,17 +240,6 @@ textarea {
     height: 100dvh;
 }
 
-/* Static edge light gives the workspace depth without continuous GPU work. */
-.layout::before,
-.login-page::before {
-    content: "";
-    position: fixed;
-    inset: 0;
-    z-index: 0;
-    pointer-events: none;
-    background: radial-gradient(ellipse at 65% 0%, rgba(92, 158, 230, 0.07), transparent 55%);
-}
-
 .app-shell {
     position: relative;
     min-width: 0;
@@ -332,7 +270,7 @@ textarea {
     align-items: center;
     gap: 12px;
     padding: 12px 16px;
-    background: var(--surface);
+    background: var(--header-bg);
     border-bottom: 1px solid var(--border);
     flex-shrink: 0;
 }
@@ -344,27 +282,29 @@ textarea {
 }
 
 /* ════════════════════════════════════════════════════════════════════════════
-   SIDEBAR · flat graphite plane, hairline on the right
+   SIDEBAR
    ════════════════════════════════════════════════════════════════════════════ */
 .sidebar {
+    --bg-card: #0d211b;
+    --surface2: #1b372c;
+    --muted: #a3b6a8;
+    --border: #30493c;
+    --accentDim: #294635;
+    color: var(--text);
     width: var(--sidebar-w);
-    background: var(--glass-bg);
-    backdrop-filter: var(--glass-filter);
-    -webkit-backdrop-filter: var(--glass-filter);
-    border-right: 1px solid var(--border);
+    background: var(--bg-card);
     display: flex;
     flex-direction: column;
     flex-shrink: 0;
     position: fixed;
-    left: 0;
+    inset: 0 auto 0 0;
     transform: translateX(-100%);
-    top: 0;
-    bottom: 0;
+    visibility: hidden;
     z-index: 1000;
-    transition: transform 0.24s var(--ease-out);
 }
 
 .sidebar.open {
+    visibility: visible;
     transform: translateX(0);
 }
 
@@ -372,77 +312,44 @@ textarea {
     height: 100%;
     display: flex;
     flex-direction: column;
-    gap: var(--space-4);
-    padding: 20px 12px 16px;
+    gap: 18px;
+    padding: 18px 12px 14px;
 }
 
-.sidebar-header-row {
+.sidebar-header-row, .sidebar-brand-stack, .brand-lockup {
     display: flex;
-    gap: 10px;
-    align-items: flex-start;
+    align-items: center;
+    gap: 8px;
 }
 
-.sidebar-brand-stack {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 10px;
-    width: 100%;
-}
+.sidebar-brand-stack { flex: 1; min-width: 0; }
 
 .brand-lockup {
-    display: inline-flex;
-    align-items: center;
-    gap: 14px;
-    min-width: 0;
     flex: 1;
-    padding: 4px 6px;
+    padding: 4px;
     border: 0;
     border-radius: var(--r-md);
     background: transparent;
-    color: var(--text);
+    color: inherit;
     text-align: left;
     cursor: pointer;
-    transition: background 0.2s var(--ease-out);
 }
 
-.brand-lockup:hover {
-    background: var(--surface2);
-}
+.brand-lockup:hover { background: var(--surface2); }
 
 .logo-img {
     width: 36px;
     height: 36px;
     object-fit: cover;
-    border-radius: var(--r-md);
-    border: 1px solid var(--border);
-    flex-shrink: 0;
+    border-radius: 8px;
 }
 
-.brand-copy {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
+.logo-text, .login-brand {
+    font-family: 'Space Grotesk', var(--font-body);
+    font-size: 1.65rem;
+    font-weight: 600;
+    letter-spacing: -.065em;
 }
-
-.logo-text {
-    font-family: var(--font-display);
-    font-size: 0.95rem;
-    font-weight: 700;
-    letter-spacing: 0.22em;
-    color: var(--text);
-}
-
-.logo-subtitle {
-    margin-top: 2px;
-    font-family: var(--font-mono);
-    font-size: 0.58rem;
-    font-weight: 500;
-    letter-spacing: 0.16em;
-    text-transform: uppercase;
-    color: var(--muted);
-}
-
 .shell-icon-btn {
     width: 34px;
     height: 34px;
@@ -470,6 +377,15 @@ textarea {
     height: 16px;
 }
 
+.nav-group { display: grid; gap: 2px; }
+.nav-group + .nav-group { margin-top: 16px; }
+.nav-group-title {
+    padding: 0 11px 4px;
+    color: var(--muted);
+    font: 500 .73rem var(--font-body);
+    letter-spacing: .02em;
+}
+
 .sidebar-nav {
     flex: 1;
     padding: 6px 0;
@@ -486,8 +402,8 @@ textarea {
     align-items: center;
     gap: 12px;
     width: 100%;
-    padding: 11px 12px;
-    min-height: 44px;
+    padding: 8px 10px;
+    min-height: 37px;
     border: 0;
     border-radius: var(--r-md);
     background: transparent;
@@ -506,25 +422,10 @@ textarea {
 
 .nav-item.active {
     background: var(--accentDim);
-    color: var(--text);
-    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 16%, transparent);
-}
-
-.nav-item.active .nav-icon {
     color: var(--accent);
 }
 
-.nav-item.active::after {
-    content: "";
-    position: absolute;
-    top: 50%;
-    right: 10px;
-    width: 4px;
-    height: 4px;
-    border-radius: 50%;
-    background: var(--accent);
-    transform: translateY(-50%);
-}
+.nav-item.active .nav-icon { color: inherit; }
 
 .nav-icon {
     width: 22px;
@@ -572,6 +473,7 @@ textarea {
 @media (min-width: 768px) {
     .sidebar {
         position: relative;
+        visibility: visible;
         left: 0;
         transform: none;
         box-shadow: none;
@@ -579,7 +481,7 @@ textarea {
     }
 
     .sidebar.collapsed {
-        width: 84px;
+        width: 70px;
     }
 
     .sidebar.collapsed .sidebar-panel {
@@ -587,6 +489,7 @@ textarea {
     }
 
     .sidebar.collapsed .sidebar-brand-stack {
+        flex-direction: column;
         align-items: center;
         justify-content: center;
     }
@@ -596,24 +499,20 @@ textarea {
         justify-content: center;
     }
 
-    .sidebar.collapsed .nav-item.active::after {
-        top: 6px;
-        right: 6px;
-        transform: none;
-    }
+
 }
 
 /* ════════════════════════════════════════════════════════════════════════════
-   TOPBAR · a graphite band under a hairline
+   TOPBAR
    ════════════════════════════════════════════════════════════════════════════ */
 .shell-topbar {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    min-height: 72px;
-    padding: 16px var(--page-gutter);
-    background: var(--glass-bg);
+    min-height: 58px;
+    padding: 10px var(--page-gutter);
+    background: var(--header-bg);
     backdrop-filter: var(--glass-filter);
     -webkit-backdrop-filter: var(--glass-filter);
     border-bottom: 1px solid var(--border);
@@ -629,49 +528,24 @@ textarea {
     gap: 14px;
 }
 
-.shell-page-meta {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 4px;
+.shell-page-heading-row { display: flex; align-items: center; gap: 12px; }
+.shell-section, .breadcrumb-divider { color: var(--muted); }
+.breadcrumb-divider { opacity: .58; }
+.shell-page-heading { font-weight: 650; }
+
+.workspace-heading {
+    flex: 0 0 auto;
+    margin-bottom: 24px;
 }
 
-.shell-page-heading-row {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 8px;
+.workspace-heading h1 {
+    font-size: clamp(2rem, 3.2vw, 3.4rem);
+    font-weight: 550;
+    letter-spacing: -.065em;
+    line-height: 1.08;
 }
 
-.shell-page-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 2px;
-    background: var(--accent);
-    transition: background 0.25s var(--ease-out);
-}
-
-.shell-page-heading {
-    font-family: var(--font-display);
-    font-size: 1.05rem;
-    font-weight: 600;
-    letter-spacing: 0.015em;
-    color: var(--text);
-}
-
-.shell-page-pill {
-    display: inline-flex;
-    align-items: center;
-    padding: 2px 0 0;
-    border: 0;
-    background: none;
-    font-family: var(--font-mono);
-    font-size: 0.64rem;
-    font-weight: 500;
-    letter-spacing: 0.03em;
-    text-transform: lowercase;
-    color: var(--muted);
-}
+.workspace-heading p { margin-top: 7px; font-size: .96rem; color: var(--muted); }
 
 .shell-status-chip {
     display: inline-flex;
@@ -686,7 +560,6 @@ textarea {
     font-size: 0.64rem;
     font-weight: 500;
     letter-spacing: 0.04em;
-    text-transform: lowercase;
     color: var(--muted);
 }
 
@@ -755,11 +628,17 @@ textarea {
     overflow: hidden;
 }
 
+.page:not(.page-flush) {
+    background: linear-gradient(to bottom, var(--header-bg), transparent 10rem);
+}
+
 .page > * {
     width: 100%;
-    max-width: 1440px;
+    max-width: 1320px;
     margin: 0 auto;
 }
+
+.page > .workspace-heading { margin-bottom: 24px; }
 
 .page.page-flush > * {
     max-width: none;
@@ -794,7 +673,7 @@ textarea {
     gap: 8px;
 }
 
-/* ── GRAPHITE LAB kit · shared layout components ────────────────────────────
+/* ── Shared page components ────────────────────────────
    Pages build on these: page-wrap, page-toolbar, panel, row-list, list-row. */
 .page-wrap {
     width: 100%;
@@ -813,9 +692,7 @@ textarea {
 }
 
 .page-readout {
-    font-family: var(--font-mono);
-    font-size: 0.7rem;
-    letter-spacing: 0.02em;
+    font-size: .86rem;
     color: var(--muted);
 }
 
@@ -842,22 +719,14 @@ textarea {
     gap: 12px;
     padding: 16px 20px;
     border-bottom: 1px solid var(--border);
-    /* Not a flat fill: a short top-down wash reads as the light falling on the
-       lip of the panel, and keeps the head distinct from the body without a
-       second border. */
-    background: linear-gradient(180deg,
-        color-mix(in srgb, var(--text) 5%, transparent),
-        transparent);
+    background: var(--header-bg);
 }
 
 .panel-title {
     margin: 0;
-    font-family: var(--font-display);
-    font-size: 0.7rem;
-    font-weight: 600;
-    letter-spacing: 0.16em;
-    text-transform: uppercase;
-    color: color-mix(in srgb, var(--text) 78%, transparent);
+    font: 600 1.02rem var(--font-display);
+    letter-spacing: -.025em;
+    color: var(--text);
 }
 
 .panel-count {
@@ -992,15 +861,14 @@ textarea {
 }
 
 .empty-title {
-    font-family: var(--font-display);
-    font-size: 0.86rem;
-    font-weight: 600;
+    font: 600 1.15rem var(--font-display);
+    letter-spacing: -.025em;
     color: var(--text);
 }
 
 .empty-hint {
-    font-family: var(--font-mono);
-    font-size: 0.68rem;
+    max-width: 48ch;
+    font-size: .92rem;
     color: var(--muted);
 }
 
@@ -1334,7 +1202,8 @@ select:focus {
 
 input::placeholder,
 textarea::placeholder {
-    color: color-mix(in srgb, var(--muted) 78%, transparent);
+    color: var(--muted);
+    opacity: 1;
 }
 
 select {
@@ -1478,7 +1347,7 @@ label {
     cursor: pointer;
     white-space: nowrap;
     text-decoration: none;
-    box-shadow: var(--edge-sheen), 0 1px 2px rgba(0, 0, 0, 0.3);
+    box-shadow: var(--shadow-sm);
     transition: transform 0.18s var(--ease-out),
         background 0.18s var(--ease-out), border-color 0.18s var(--ease-out),
         box-shadow 0.25s var(--ease-out), color 0.18s var(--ease-out), filter 0.18s var(--ease-out);
@@ -1490,7 +1359,7 @@ label {
     transform: translateY(-1px);
     background: color-mix(in srgb, var(--text) 7%, var(--bg-card));
     border-color: color-mix(in srgb, var(--text) 32%, transparent);
-    box-shadow: var(--edge-sheen), 0 4px 14px -4px rgba(0, 0, 0, 0.5);
+    box-shadow: var(--shadow-sm);
 }
 
 .btn:active {
@@ -1800,7 +1669,7 @@ label {
     flex-direction: column;
     gap: 14px;
     scroll-behavior: smooth;
-    max-width: 980px;
+    max-width: 850px;
     margin: 0 auto;
     width: 100%;
 }
@@ -1830,89 +1699,86 @@ label {
 
 /* ── Welcome screen ───────────────────────────────────────────────────────── */
 .chat-welcome {
-    text-align: center;
-    margin: auto;
     width: 100%;
-    min-width: 0;
-    max-width: 760px;
-    padding: 48px 24px;
+    max-width: 790px;
+    margin: auto;
+    padding: 12px 0;
+}
+
+.conversation-cover {
     position: relative;
+    isolation: isolate;
+    overflow: hidden;
     display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 14px;
+    align-items: flex-end;
+    min-height: clamp(190px, 27vh, 310px);
+    border-radius: 16px;
+    padding: clamp(20px, 3.5vw, 48px);
+    background: #10392c;
+    color: #f4f8e9;
 }
 
-.chat-welcome-mark {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 14px;
+.conversation-cover::before {
+    position: absolute;
+    content: "";
+    inset: 0;
+    z-index: -1;
+    background: linear-gradient(90deg, #10392c 6%, rgb(16 57 44 / 93%) 33%, transparent 76%),
+        url('./assets/neuron-plate.webp') right 47% / 87% auto no-repeat;
 }
 
-.chat-logo {
-    width: 56px;
-    height: 56px;
+.cover-copy { width: 56%; }
+
+.cover-copy h1 {
+    max-width: 11ch;
+    font-size: clamp(2.2rem, 4vw, 4rem);
+    font-weight: 500;
+    letter-spacing: -.065em;
+    line-height: 1.01;
+    text-wrap: balance;
 }
 
-.chat-hero-kicker {
-    display: inline-flex;
-    align-items: center;
-    min-height: 26px;
-    padding: 0 10px;
-    border-radius: 999px;
-    border: 1px solid var(--border);
-    background: var(--surface2);
-    color: var(--muted);
-    font-size: 0.68rem;
-    font-weight: 600;
-}
-
-.welcome-title {
-    font-size: clamp(1.8rem, 3.2vw, 2.8rem);
-    font-weight: 700;
-    line-height: 1.15;
-    letter-spacing: -0.05em;
-    color: var(--text);
-    background: none;
-    -webkit-text-fill-color: currentColor;
-}
-
-.welcome-desc {
-    max-width: 480px;
-    font-size: 1rem;
-    line-height: 1.55;
-    color: var(--muted);
+.cover-copy p {
+    max-width: 32ch;
+    margin-top: 16px;
+    color: #d7e6d6;
+    font-size: .92rem;
+    line-height: 1.5;
 }
 
 .chat-starter-grid {
-    width: 100%;
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr));
-    gap: 10px;
-    max-width: 680px;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    margin-top: 12px;
+    gap: 8px;
 }
 
 .chat-starter-btn {
-    min-height: 64px;
-    padding: 14px;
-    border-radius: var(--r-lg);
+    padding: 16px;
+    display: grid;
+    align-content: start;
+    gap: 5px;
+    border-radius: var(--r-md);
     border: 1px solid var(--border);
     background: var(--bg-card);
     color: var(--text);
-    font: inherit;
-    line-height: 1.4;
     text-align: left;
     cursor: pointer;
-    transition: transform 0.18s var(--ease-out), border-color 0.18s var(--ease-out), background 0.18s var(--ease-out);
 }
 
-.chat-starter-btn:hover {
-    transform: translateY(-2px);
-    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
-    background: var(--surface2);
-    box-shadow: var(--edge-sheen), 0 10px 26px -12px rgba(0, 0, 0, 0.6);
+.chat-starter-btn:hover { border-color: var(--accent); background: var(--accentDim); }
+.starter-topic { color: var(--muted); font-size: .74rem; }
+.starter-title { font-size: .93rem; line-height: 1.3; font-weight: 600; }
+
+@media (min-width: 768px) and (min-height: 680px) {
+    .chat-layout:has(.chat-welcome) { justify-content: center; }
+    .chat-layout:has(.chat-welcome) .chat-messages { flex: 0 1 auto; margin: 0 auto; padding-bottom: 8px; }
+    .chat-layout:has(.chat-welcome) .chat-input-area { padding-bottom: 0; }
+}
+
+@media (min-width: 768px) and (max-width: 1079px) and (min-height: 680px) {
+    .chat-layout:has(.chat-welcome) .chat-mobile-bar { margin-bottom: auto; }
+    .chat-layout:has(.chat-welcome) .chat-input-area { margin-bottom: auto; }
 }
 
 /* ── Chat bubbles ─────────────────────────────────────────────────────────── */
@@ -2022,7 +1888,7 @@ label {
     flex-direction: column;
     align-items: center;
     width: 100%;
-    max-width: 980px;
+    max-width: 850px;
     margin: 0 auto;
 }
 
@@ -2052,6 +1918,7 @@ label {
     font-size: 0.9rem;
     color: var(--text);
     flex: 1;
+    min-width: 0;
     resize: none;
     overflow-y: hidden;
     line-height: 1.4;
@@ -2177,71 +2044,60 @@ label {
    LOGIN PAGE
    ════════════════════════════════════════════════════════════════════════════ */
 .login-page {
-    position: relative;
-    display: flex;
-    align-items: center;
-    justify-content: center;
+    min-height: 100dvh;
     height: 100dvh;
-    width: 100vw;
-    padding: 24px;
-    background: linear-gradient(180deg, #06080e 0%, var(--bg) 100%);
+    padding: clamp(16px, 4vw, 64px);
+    display: grid;
+    overflow-y: auto;
+    background: var(--surface);
 }
+
+.login-spread {
+    margin: auto;
+    display: grid;
+    grid-template-columns: 1.05fr 1fr;
+    width: min(100%, 990px);
+    min-height: min(570px, 84dvh);
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    overflow: hidden;
+    background: var(--bg-card);
+    box-shadow: var(--shadow-lg);
+}
+
+.login-art {
+    padding: clamp(22px, 3vw, 40px);
+    background: linear-gradient(180deg, rgb(10 41 29 / 55%), transparent 32%), #10392c url('./assets/neuron-plate.webp') 60% center / cover;
+    color: #f1f7e8;
+}
+
+.login-brand { display: flex; gap: 12px; align-items: center; }
+.login-brand img { border-radius: 8px; }
 
 .login-card {
-    position: relative;
-    z-index: 1;
-    width: 100%;
-    max-width: 420px;
-    padding: 32px 28px;
-    border-radius: var(--r-lg);
-    background: var(--glass-bg);
-    backdrop-filter: var(--glass-filter);
-    -webkit-backdrop-filter: var(--glass-filter);
-    border: 1px solid var(--glass-border);
-    box-shadow: var(--glass-highlight), var(--shadow-lg);
-    text-align: center;
+    align-self: center;
+    padding: clamp(32px, 5vw, 68px);
 }
 
-.login-header h1 {
-    font-size: 28px;
-    letter-spacing: 0.1em;
-    margin-bottom: 4px;
-    color: var(--text);
-}
-
-.login-header p {
-    color: var(--muted);
-    font-size: 14px;
+.login-card h1 {
+    max-width: 10ch;
+    font-size: clamp(2.25rem, 4vw, 3.6rem);
+    letter-spacing: -.065em;
+    font-weight: 550;
+    line-height: 1.02;
     margin-bottom: 32px;
 }
 
-.login-form {
-    display: flex;
-    flex-direction: column;
-    gap: 20px;
-    text-align: left;
-}
+.login-form { display: grid; gap: 16px; }
+.login-form .login-btn { height: 44px; }
+.login-help { color: var(--muted); font-size: .8rem; line-height: 1.6; }
+.login-help code { font-size: .92em; }
 
-.login-btn {
-    width: 100%;
-    height: 40px;
-    padding: 0 12px;
-    font-size: 15px;
-    margin-top: 10px;
-}
-
-.login-footer {
-    margin-top: 32px;
-    font-size: 12px;
-    color: var(--muted);
-}
-
-.login-footer code {
-    background: var(--surface2);
-    padding: 2px 6px;
-    border-radius: var(--r-sm);
-    color: var(--accent);
-    font-family: var(--font-mono);
+@media (max-width: 660px) {
+    .login-spread { grid-template-columns: 1fr; max-width: 420px; min-height: 0; }
+    .login-art { min-height: clamp(110px, 22vh, 190px); background-position: center 48%; }
+    .login-card { padding: 28px 24px; }
+    .login-card h1 { max-width: none; margin-bottom: 24px; }
 }
 
 /* ════════════════════════════════════════════════════════════════════════════
@@ -2282,17 +2138,24 @@ label {
    components (src/components/canvas/*, NodeDetails.vue).
    ════════════════════════════════════════════════════════════════════════════ */
 #page-workflows,
+.node-context-menu,
+body:has(#page-workflows.active) .ss-dropdown,
 .nd-overlay,
 .curl-modal-overlay {
     color-scheme: dark;
-    --bg: #0a0a0c;
-    --bg-card: #1b1b20;
-    --surface: #16161a;
-    --surface2: #1f1f25;
+    --bg: #112b24;
+    --canvas-dots: #bfd5bf;
+    --canvas-edge-color: #95b2a4;
+    --canvas-edge-color-hover: #d7e8ac;
+    --node-bg: #264a3c;
+    --focus-ring: #d7e8ac;
+    --bg-card: #213f34;
+    --surface: #1c392f;
+    --surface2: #2a4b3d;
     --border: rgba(255, 255, 255, 0.09);
     --text: #f2f7ff;
     --muted: #a6a6b2;
-    --accent: #56e6c8;
+    --accent: #cce3a4;
     --accentDim: rgba(86, 230, 200, 0.2);
     --green: #73ebb5;
     --greenDim: #10372b;
@@ -2324,7 +2187,17 @@ label {
    ════════════════════════════════════════════════════════════════════════════ */
 @media (max-width: 960px) {
     .shell-status-chip {
-        display: none;
+        padding: 0;
+        border: 0;
+        background: none;
+        min-height: 0;
+    }
+    .connection-label {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
     }
 
     .shell-topbar {
@@ -2436,9 +2309,19 @@ label {
         padding: 24px 4px;
     }
 
-    .shell-page-pill {
-        display: none;
-    }
+    .shell-topbar-left, .shell-topbar-right { gap: 7px; }
+    .shell-page-heading-row { gap: 7px; }
+    .shell-section, .breadcrumb-divider { display: none; }
+    .shell-topbar { flex-wrap: nowrap; }
+    .shell-topbar-left { flex-shrink: 0; }
+    .shell-topbar-right { min-width: 0; }
+    .shell-topbar .search-field { flex: 1 1 0; min-width: 0; }
+    .cover-copy { width: 68%; }
+    .cover-copy p { font-size: .85rem; }
+    .chat-starter-grid { grid-template-columns: 1fr; gap: 5px; }
+    .chat-starter-btn { display: flex; align-items: baseline; padding: 11px 13px; }
+    .starter-topic { min-width: 64px; }
+    .conversation-cover { min-height: 175px; }
 
     .chat-messages {
         gap: 18px;
@@ -2546,7 +2429,7 @@ textarea {
         grid-template-columns: repeat(5, 1fr);
         min-height: var(--tabbar-h);
         padding: 4px max(6px, env(safe-area-inset-right)) max(4px, env(safe-area-inset-bottom)) max(6px, env(safe-area-inset-left));
-        background: var(--glass-bg);
+        background: var(--header-bg);
         backdrop-filter: var(--glass-filter);
         -webkit-backdrop-filter: var(--glass-filter);
         border-top: 1px solid var(--glass-border);
@@ -2735,9 +2618,6 @@ textarea {
 }
 
 @media (prefers-reduced-transparency: reduce) {
-    .shell-topbar,
-    .sidebar,
-    .mobile-tabbar,
     .panel,
     .modal {
         background: var(--bg-card);

@@ -18,6 +18,7 @@ import {
 import { buildTtsEnvelope, readLevel } from '../lib/audioLevel.js'
 import { loadVoiceTuning, saveVoiceTuning, VOICE_TUNING_RANGES, VOICE_TUNING_DEFAULTS } from '../lib/voiceTuning.js'
 import { probeLocal, synthLocal } from '../lib/ttsLocal.js'
+import { plainTextForSpeech } from '../lib/speechText.js'
 import SearchInput from '../components/SearchInput.vue'
 import VoiceOrb from '../components/VoiceOrb.vue'
 import EnrollWakeWord from '../components/EnrollWakeWord.vue'
@@ -41,9 +42,9 @@ const inputEl = ref(null)
 // hydrate them with authenticated blob URLs after each DOM update.
 watch(messages, () => hydrateSecureImages(messagesEl.value), { flush: 'post', deep: true })
 const starterPrompts = [
-  'Summarize my connected services and tell me what is missing.',
-  'Help me design a workflow for inbound lead qualification.',
-  'Review my model setup and suggest a cleaner routing strategy.',
+  { title: 'Check my connections', topic: 'Services', text: 'Summarize my connected services and tell me what is missing.' },
+  { title: 'Design a lead workflow', topic: 'Workflows', text: 'Help me design a workflow for inbound lead qualification.' },
+  { title: 'Review model routing', topic: 'Models', text: 'Review my model setup and suggest a cleaner routing strategy.' },
 ]
 
 // Current in-flight agent response
@@ -86,8 +87,7 @@ function onRunStalled() {
 // the agent only sees that thread's history; long-term memory stays shared.
 const conversations = ref([])
 const currentSessionId = ref(null)
-// On phones (<768px) the history pane becomes an off-canvas drawer; this
-// drives it. Desktop ignores it — the pane is always in flow there.
+// The conversation list becomes a drawer below the wide desktop layout.
 const historyOpen = ref(false)
 
 // Chat-history search (over message content, not just titles). Debounced
@@ -146,10 +146,24 @@ function uuid() {
   })
 }
 
+// Stored traces carry the server palette from when the run was recorded.
+const savedTraceColors = {
+  '#98a6a1': 'var(--muted)',
+  '#d7e7bc': 'var(--green)',
+  '#b5cbc6': 'var(--muted)',
+  '#d9c187': 'var(--yellow)',
+  '#b7d79a': 'var(--green)',
+  '#e4a1a1': 'var(--red)',
+}
+
 function rowToMessage(m) {
   if (m.role === 'trace') {
     // Persisted reasoning trace — rehydrated collapsed to save space.
-    return { role: 'trace', trace: Array.isArray(m.items) ? m.items : [], collapsed: true }
+    const trace = (Array.isArray(m.items) ? m.items : []).map(item => ({
+      ...item,
+      color: savedTraceColors[item.color] || 'var(--muted)',
+    }))
+    return { role: 'trace', trace, collapsed: true }
   }
   // noAnim: rehydrated history must not replay the fade-in-up entrance —
   // reopening a long thread otherwise animates every bubble at once.
@@ -312,7 +326,7 @@ function handleWsEvent(ev) {
     case 'thinking':
       if (ev.run_id !== currentRunId) break
       if (traceIdx >= 0) {
-        messages.value[traceIdx].trace.push({ text: `... ${ev.text}`, color: '#98a6a1' })
+        messages.value[traceIdx].trace.push({ text: `... ${ev.text}`, color: 'var(--muted)' })
       }
       if (agentIdx >= 0 && messages.value[agentIdx].thinking) {
         messages.value[agentIdx].status = prettyStatus(ev.text)
@@ -325,7 +339,7 @@ function handleWsEvent(ev) {
       if (traceIdx >= 0) {
         messages.value[traceIdx].trace.push({
           text: `Model ${ev.model} iter ${ev.iteration}${dur}`,
-          color: '#d7e7bc',
+          color: 'var(--green)',
         })
       }
       if (agentIdx >= 0 && messages.value[agentIdx].thinking) {
@@ -340,7 +354,7 @@ function handleWsEvent(ev) {
       if (traceIdx >= 0) {
         messages.value[traceIdx].trace.push({
           text: `Tools ${ev.tier} -> [${(ev.tools || []).join(', ')}] ${par}`,
-          color: '#b5cbc6',
+          color: 'var(--muted)',
         })
       }
       if (agentIdx >= 0 && messages.value[agentIdx].thinking && (ev.tools || []).length) {
@@ -355,7 +369,7 @@ function handleWsEvent(ev) {
         messages.value[traceIdx].trace.push({
           id: ev.tool_call_id,
           text: `Start ${ev.tool}...`,
-          color: '#d9c187',
+          color: 'var(--yellow)',
         })
       }
       if (agentIdx >= 0 && messages.value[agentIdx].thinking) {
@@ -372,12 +386,12 @@ function handleWsEvent(ev) {
           items[i] = {
             ...items[i],
             text: `${ev.ok ? 'OK' : 'ERR'} ${ev.tool} ${ev.duration_ms}ms`,
-            color: ev.ok ? '#b7d79a' : '#e4a1a1',
+            color: ev.ok ? 'var(--green)' : 'var(--red)',
           }
         } else {
           items.push({
             text: `${ev.ok ? 'OK' : 'ERR'} ${ev.tool} ${ev.duration_ms}ms`,
-            color: ev.ok ? '#b7d79a' : '#e4a1a1',
+            color: ev.ok ? 'var(--green)' : 'var(--red)',
           })
         }
       }
@@ -406,7 +420,7 @@ function handleWsEvent(ev) {
     case 'memory_hit':
       if (ev.run_id !== currentRunId) break
       if (traceIdx >= 0) {
-        messages.value[traceIdx].trace.push({ text: `${ev.count} memories retrieved`, color: '#b5cbc6' })
+        messages.value[traceIdx].trace.push({ text: `${ev.count} memories retrieved`, color: 'var(--muted)' })
       }
       break
 
@@ -1364,19 +1378,6 @@ watch(handsFreePhase, (phase) => {
   else if (phase !== 'speaking') stopBargeMonitor()
 })
 
-// The agent bubble renders markdown; the utterance needs the prose only.
-function plainTextForSpeech(md) {
-  return String(md || '')
-    .replace(/```[\s\S]*?```/g, ' Code block omitted. ')
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-    .replace(/^#{1,6}\s+/gm, '')
-    .replace(/[*_~>#`]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-}
-
 // True when a sentence fragment is worth synthesizing: it must contain at
 // least one letter or number, so emoji-only or pure-punctuation fragments
 // ("🎉", "* * *") can't reach an engine and read as garbage (or trip the
@@ -1992,6 +1993,7 @@ watch(disabled, (newVal) => {
 <template>
   <div class="chat-workspace">
     <aside
+      aria-label="Conversation history"
       class="conv-pane"
       :class="{ open: historyOpen }"
     >
@@ -2063,7 +2065,6 @@ watch(disabled, (newVal) => {
           :key="c.id"
           class="conv-item"
           :class="{ active: c.id === currentSessionId }"
-          @click="openConversation(c.id)"
         >
           <input
             v-if="renamingId === c.id"
@@ -2078,9 +2079,11 @@ watch(disabled, (newVal) => {
             @keydown.esc.prevent="cancelRename"
             @blur="commitRename(c)"
           >
-          <div
+          <button
             v-else
+            type="button"
             class="conv-item-text"
+            @click="openConversation(c.id)"
           >
             <span
               class="conv-title"
@@ -2096,7 +2099,7 @@ watch(disabled, (newVal) => {
                 :key="i"
               ><mark v-if="seg.mark">{{ seg.text }}</mark><template v-else>{{ seg.text }}</template></template>
             </span>
-          </div>
+          </button>
           <button
             class="conv-edit"
             type="button"
@@ -2265,28 +2268,26 @@ watch(disabled, (newVal) => {
           v-if="voiceConversation || messages.length === 0"
           class="chat-welcome"
         >
-          <div class="chat-welcome-mark">
-            <img
-              src="/favicon.png"
-              alt="Axon"
-              class="logo-img chat-logo"
-            >
+          <div class="conversation-cover">
+            <div class="cover-copy">
+              <h1>What are we working on?</h1>
+              <p>Ask Axon a question or start with one of these tasks.</p>
+            </div>
           </div>
-          <h1 class="welcome-title">
-            What will you build today?
-          </h1>
-          <p class="welcome-desc">
-            Research, create, and automate with Axon. Bring an idea — let’s work through the details.
-          </p>
-          <div class="chat-starter-grid">
+          <div
+            class="chat-starter-grid"
+            aria-label="Suggested prompts"
+          >
             <button
               v-for="prompt in starterPrompts"
-              :key="prompt"
+              :key="prompt.topic"
               type="button"
               class="chat-starter-btn"
-              @click="useStarterPrompt(prompt)"
+              :title="prompt.text"
+              @click="useStarterPrompt(prompt.text)"
             >
-              {{ prompt }}
+              <span class="starter-topic">{{ prompt.topic }}</span>
+              <span class="starter-title">{{ prompt.title }}</span>
             </button>
           </div>
         </div>
@@ -2451,7 +2452,8 @@ watch(disabled, (newVal) => {
             v-model="input"
             class="chat-textarea"
             :disabled="disabled"
-            placeholder="Message Axon..."
+            aria-label="Message Axon"
+            placeholder="Message Axon…"
             rows="1"
             @keydown="onKeydown"
           />
@@ -2763,13 +2765,14 @@ watch(disabled, (newVal) => {
 }
 
 .conv-pane {
-  width: 260px;
+  width: clamp(216px, 19vw, 296px);
+  order: 1;
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
   gap: 10px;
   padding: 20px 14px;
-  border-right: 1px solid var(--border);
+  border-left: 1px solid var(--border);
   background: var(--surface);
   min-height: 0;
 }
@@ -2781,9 +2784,9 @@ watch(disabled, (newVal) => {
   gap: 8px;
   padding: 10px 12px;
   border-radius: 10px;
-  border: 1px solid rgba(148, 163, 184, 0.28);
-  background: transparent;
-  color: inherit;
+  border: 1px solid var(--accent);
+  background: var(--accent);
+  color: var(--bg-card);
   font-size: 0.9rem;
   font-weight: 600;
   cursor: pointer;
@@ -2791,8 +2794,7 @@ watch(disabled, (newVal) => {
 }
 
 .conv-new:hover {
-  background: rgba(148, 163, 184, 0.12);
-  border-color: rgba(148, 163, 184, 0.45);
+  background: color-mix(in srgb, var(--accent) 84%, black);
 }
 
 .conv-search {
@@ -2834,6 +2836,13 @@ watch(disabled, (newVal) => {
 }
 
 .conv-item-text {
+  width: 100%;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  cursor: pointer;
   flex: 1;
   min-width: 0;
   display: flex;
@@ -2868,8 +2877,8 @@ watch(disabled, (newVal) => {
   min-width: 0;
   font-size: 0.88rem;
   font-family: inherit;
-  color: inherit;
-  background: rgba(15, 23, 42, 0.35);
+  color: var(--text);
+  background: var(--bg-card);
   border: 1px solid rgba(94, 234, 212, 0.5);
   border-radius: 6px;
   padding: 3px 6px;
@@ -2892,6 +2901,8 @@ watch(disabled, (newVal) => {
   transition: opacity 0.12s var(--ease-out), background 0.12s var(--ease-out), color 0.12s var(--ease-out);
 }
 
+.conv-item:focus-within .conv-del,
+.conv-item:focus-within .conv-edit,
 .conv-item:hover .conv-del,
 .conv-item.active .conv-del,
 .conv-item:hover .conv-edit,
@@ -3129,6 +3140,7 @@ watch(disabled, (newVal) => {
   transition: opacity 0.12s var(--ease-out), color 0.12s var(--ease-out);
 }
 
+.chat-msg.agent:focus-within .msg-speak,
 .chat-msg.agent:hover .msg-speak,
 .msg-speak.speaking {
   opacity: 0.65;
@@ -3139,6 +3151,18 @@ watch(disabled, (newVal) => {
   color: var(--accent);
 }
 
+@media (min-width: 1080px) {
+  .conv-pane .conv-drawer-head {
+    display: block;
+    font: 600 1.125rem var(--font-display);
+    margin: 6px 0 12px;
+  }
+
+  .conv-drawer-close {
+    display: none;
+  }
+}
+
 /* ── Phone layer (shares the shell's 768px breakpoint) ──────────────────── */
 /* Hidden outside the phone breakpoint. */
 .chat-mobile-bar,
@@ -3147,7 +3171,7 @@ watch(disabled, (newVal) => {
   display: none;
 }
 
-@media (max-width: 767px) {
+@media (max-width: 1079px) {
   /* Slim header inside the chat column: History opens the drawer, plus a
      reachable New chat (the drawer's own button is off-canvas). */
   .chat-mobile-bar {
@@ -3157,6 +3181,7 @@ watch(disabled, (newVal) => {
     flex-shrink: 0;
     padding: 8px 12px;
     border-bottom: 1px solid var(--border);
+    background: var(--header-bg);
   }
 
   .chat-mobile-btn {
@@ -3267,6 +3292,24 @@ watch(disabled, (newVal) => {
   .chat-msg.agent .msg-speak {
     opacity: 0.55;
   }
+}
+
+@media (max-width: 600px) {
+  .chat-input-floating {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 4px;
+    padding: 6px;
+  }
+
+  .chat-input-floating .chat-textarea {
+    flex: 1 0 100%;
+    padding: 8px;
+    max-height: 25dvh;
+    overflow-y: auto;
+  }
+
+  .chat-input-floating button { margin-left: 0; }
 }
 
 /* ── Follow-up window tuning modal ─────────────────────────────────────────── */

@@ -186,7 +186,7 @@ function onTidyUp() {
 .control-group {
   display: flex;
   flex-direction: column;
-  background: rgba(25, 25, 35, 0.85);
+  background: var(--bg-card);
   backdrop-filter: blur(12px);
   border: 1px solid var(--border, rgba(255, 255, 255, 0.1));
   border-radius: 10px;

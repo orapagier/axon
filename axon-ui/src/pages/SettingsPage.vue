@@ -66,16 +66,33 @@ const categoryEntries = computed(() =>
     .sort((a, b) => a.meta.title.localeCompare(b.meta.title))
 )
 
-const sections = computed(() => [
-  ...categoryEntries.value.map((category) => ({
-    id: `category:${category.key}`,
-    title: category.meta.title,
-    meta: String(category.rows.length),
-  })),
-  { id: 'router:patterns', title: 'Router Patterns', meta: 'json', divider: true },
-  { id: 'router:test', title: 'Router Test', meta: String(routerMatchCount.value) },
-  { id: 'optimizer:panel', title: 'Self-Improvement', meta: 'panel' },
-])
+const categoryGroups = [
+  { title: 'Agent & models', keys: ['agent', 'router', 'embedder', 'memory', 'websearch'] },
+  { title: 'Voice & messaging', keys: ['stt', 'tts', 'messaging', 'instagram'] },
+  { title: 'Automation', keys: ['workflow', 'scheduler', 'watcher', 'crm'] },
+  { title: 'Storage', keys: ['backup', 'retention'] },
+]
+
+const sectionGroups = computed(() => {
+  const groups = new Map(categoryGroups.map(({ title }) => [title, []]))
+  for (const { key, meta } of categoryEntries.value) {
+    const title = categoryGroups.find(group => group.keys.includes(key))?.title || 'Other settings'
+    if (!groups.has(title)) groups.set(title, [])
+    groups.get(title).push({ id: `category:${key}`, title: meta.title })
+  }
+  groups.set('Tools', [
+    { id: 'router:patterns', title: 'Router Patterns' },
+    { id: 'router:test', title: 'Router Test' },
+    { id: 'optimizer:panel', title: 'Self-Improvement' },
+  ])
+  return Array.from(groups, ([title, sections]) => ({ title, sections }))
+    .filter(group => group.sections.length)
+})
+
+const editor = ref(null)
+watch([activeSection, settingsSearch], () => {
+  if (editor.value) editor.value.scrollTop = 0
+}, { flush: 'post' })
 
 const activeCategory = computed(() => {
   if (!activeSection.value.startsWith('category:')) return null
@@ -126,23 +143,11 @@ function dirtyCount(catKey) {
   return (byCategory.value[catKey] || []).filter((s) => s.draft !== s.value).length
 }
 
-watch(
-  sections,
-  (next) => {
-    if (!next.length) {
-      activeSection.value = ''
-      return
-    }
-    // Only default once the real settings have loaded. Otherwise, on mount the
-    // categories are still empty and `sections` only contains the router
-    // entries, which would incorrectly default the selection to Router Patterns.
-    if (!loaded.value) return
-    if (!next.some((item) => item.id === activeSection.value)) {
-      activeSection.value = next[0].id
-    }
-  },
-  { immediate: true }
-)
+watch([loaded, sectionGroups], ([ready, groups]) => {
+  if (ready && !groups.some(group => group.sections.some(item => item.id === activeSection.value))) {
+    activeSection.value = groups[0].sections[0].id
+  }
+})
 
 async function load() {
   const [d, pData, mData] = await Promise.all([
@@ -477,28 +482,65 @@ onMounted(async () => {
 <template>
   <div class="page-wrap settings-page">
     <div class="set-layout">
-      <nav class="set-rail">
-        <template
-          v-for="section in sections"
-          :key="section.id"
+      <label class="set-section-picker">
+        Settings section
+        <select
+          :value="searchActive ? '' : activeSection"
+          @change="selectSection($event.target.value)"
         >
-          <div
-            v-if="section.divider"
-            class="set-rail-rule"
-          />
+          <option
+            v-if="searchActive"
+            disabled
+            value=""
+          >Search results</option>
+          <optgroup
+            v-for="group in sectionGroups"
+            :key="group.title"
+            :label="group.title"
+          >
+            <option
+              v-for="section in group.sections"
+              :key="section.id"
+              :value="section.id"
+            >{{ section.title }}</option>
+          </optgroup>
+        </select>
+      </label>
+      <nav
+        class="set-rail"
+        aria-label="Settings sections"
+      >
+        <h1>Settings</h1>
+        <div
+          v-for="group in sectionGroups"
+          :key="group.title"
+          class="set-rail-group"
+        >
+          <h2>{{ group.title }}</h2>
           <button
+            v-for="section in group.sections"
+            :key="section.id"
             type="button"
             class="set-rail-btn"
-            :class="{ active: section.id === activeSection }"
+            :class="{ active: !searchActive && section.id === activeSection }"
+            :aria-current="!searchActive && section.id === activeSection ? 'page' : undefined"
             @click="selectSection(section.id)"
           >
-            <span class="set-rail-title">{{ section.title }}</span>
-            <span class="set-rail-count">{{ section.meta }}</span>
+            {{ section.title }}
           </button>
-        </template>
+        </div>
       </nav>
 
-      <div class="set-content">
+      <div
+        ref="editor"
+        class="set-content"
+      >
+        <h2
+          v-if="searchActive && displayedCategories.length"
+          class="set-search-title"
+        >
+          Search results
+        </h2>
         <div
           v-if="searchActive && displayedCategories.length === 0"
           class="empty-state"
@@ -941,51 +983,64 @@ onMounted(async () => {
 
 <style scoped>
 .settings-page {
-  padding-bottom: 60px;
+  display: flex;
+  flex: 1 1 0;
+  min-height: 0;
 }
+
+.set-section-picker { display: none; }
 
 .set-layout {
   display: grid;
-  grid-template-columns: 200px minmax(0, 1fr);
-  gap: 26px;
-  align-items: start;
+  grid-template-columns: clamp(205px, 18vw, 260px) minmax(0, 1fr);
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
 }
 
-/* ── Rail: bare text, hairline on the right, inset accent when active ─────── */
+.set-rail,
+.set-content {
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
 .set-rail {
-  position: sticky;
-  top: 8px;
-  max-height: calc(100vh - 90px);
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  padding-right: 12px;
+  padding: 24px 14px;
+  background: var(--surface);
   border-right: 1px solid var(--border);
 }
 
-.set-rail-rule {
-  height: 1px;
-  margin: 8px 2px;
-  background: var(--border);
+.set-rail h1 {
+  margin: 0 10px 20px;
+  font-size: 1.4rem;
+}
+
+.set-rail-group + .set-rail-group {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.set-rail-group h2 {
+  margin: 0 10px 6px;
+  font-size: .78rem;
+  font-weight: 650;
+  color: var(--text);
 }
 
 .set-rail-btn {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  display: block;
   width: 100%;
-  padding: 6px 9px;
+  padding: 8px 11px;
   border: 0;
-  border-radius: var(--r-md);
+  border-radius: var(--r-sm);
   background: transparent;
   color: var(--muted);
   font: inherit;
-  font-size: 0.8rem;
+  font-size: .84rem;
   text-align: left;
   cursor: pointer;
-  transition: background 0.15s var(--ease-out), color 0.15s var(--ease-out);
 }
 
 .set-rail-btn:hover {
@@ -994,46 +1049,45 @@ onMounted(async () => {
 }
 
 .set-rail-btn.active {
-  background: color-mix(in srgb, var(--accent) 8%, transparent);
-  color: var(--text);
-  box-shadow: inset 2px 0 0 var(--accent);
-}
-
-.set-rail-title {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-weight: 500;
-}
-
-.set-rail-btn.active .set-rail-title {
+  background: var(--accentDim);
+  color: var(--accent);
+  box-shadow: inset 3px 0 var(--accent);
   font-weight: 600;
 }
 
-.set-rail-count {
-  font-family: var(--font-mono);
-  font-size: 0.62rem;
-  color: var(--muted);
-  opacity: 0.7;
-}
-
-/* ── Content panels ───────────────────────────────────────────────────────── */
 .set-content {
   min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
+  padding: clamp(20px, 3vw, 48px);
+}
+
+.set-content > * {
+  max-width: 920px;
+  margin-inline: auto;
+}
+
+.set-content > * + * { margin-top: 20px; }
+
+.set-panel > .panel-head {
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.set-panel > .panel-head .panel-title,
+.set-search-title {
+  font-size: clamp(1.3rem, 2vw, 1.8rem);
+  line-height: 1.2;
 }
 
 .set-head-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
   min-width: 0;
 }
 
 .set-note {
-  max-width: 340px;
+  max-width: min(340px, 100%);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1046,7 +1100,7 @@ onMounted(async () => {
   margin: 0;
   padding: 10px 16px;
   border-bottom: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
-  font-size: 0.76rem;
+  font-size: .86rem;
   line-height: 1.55;
   color: var(--muted);
 }
@@ -1201,33 +1255,24 @@ onMounted(async () => {
 
 @media (max-width: 960px) {
   .set-layout {
-    grid-template-columns: 1fr;
-    gap: 14px;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
   }
 
-  .set-rail {
-    position: static;
-    max-height: none;
-    flex-direction: row;
-    flex-wrap: wrap;
-    gap: 4px;
-    padding-right: 0;
-    border-right: 0;
+  .set-rail { display: none; }
+  .set-section-picker {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 16px;
+    background: var(--header-bg);
     border-bottom: 1px solid var(--border);
-    padding-bottom: 10px;
+    color: var(--muted);
+    font-size: .8rem;
+    font-weight: 600;
   }
-
-  .set-rail-rule {
-    display: none;
-  }
-
-  .set-rail-btn {
-    width: auto;
-  }
-
-  .set-rail-btn.active {
-    box-shadow: inset 0 -2px 0 var(--accent);
-  }
+  .set-section-picker select { min-width: 0; flex: 1; color: var(--text); }
+  .set-content { padding: 16px; }
 
   .set-row-grid {
     grid-template-columns: 1fr;

@@ -207,7 +207,17 @@ onMounted(load)
 
 @media (max-width: 960px) {
   .tools-grid {
-    grid-template-columns: 1fr;
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+  }
+
+  .tools-grid .panel {
+    flex: 0 0 auto;
+  }
+
+  .tools-grid .row-list {
+    overflow: visible;
   }
 }
 </style>
