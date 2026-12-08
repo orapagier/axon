@@ -513,7 +513,7 @@ textarea {
     justify-content: space-between;
     gap: 12px;
     min-height: 58px;
-    padding: 10px var(--page-gutter);
+    padding: 10px 14px 10px var(--page-gutter);
     background: var(--header-bg);
     backdrop-filter: var(--glass-filter);
     -webkit-backdrop-filter: var(--glass-filter);
