@@ -1695,11 +1695,6 @@ label {
     background: color-mix(in srgb, var(--text) 30%, transparent);
 }
 
-/* ── Welcome screen ───────────────────────────────────────────────────────── */
-.chat-layout:not(:has(.chat-messages)) .chat-input-area {
-    margin-block: auto;
-}
-
 /* ── Chat bubbles ─────────────────────────────────────────────────────────── */
 .chat-msg {
     display: flex;
@@ -1808,7 +1803,7 @@ label {
     align-items: center;
     width: 100%;
     max-width: 850px;
-    margin: 0 auto;
+    margin: auto auto 0;
 }
 
 .chat-input-floating {
