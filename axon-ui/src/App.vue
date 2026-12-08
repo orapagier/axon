@@ -151,6 +151,7 @@ function navigate(id) {
   visitedPages.value.add(id)
   if (sidebarOpen.value) closeDrawer()
   if (id === 'chat') nextTick(() => chatPage.value?.focusComposer())
+  else nextTick(() => topbarSearchRef.value?.focus())
 }
 
 function toggleSidebar() {
@@ -185,8 +186,7 @@ const wsLabel = computed(() => {
 const topbarSearch = headerSearchFor(activePage)
 const topbarSearchRef = ref(null)
 
-// Pages no longer autofocus a local search on mount, so "/" focuses the
-// topbar field from anywhere (unless the user is already typing somewhere).
+// "/" returns focus to the page search unless the user is already typing.
 function onGlobalKeydown(e) {
   if (sidebarOpen.value && e.key === 'Escape') {
     closeDrawer()
@@ -485,10 +485,11 @@ async function logout() {
         <div class="shell-topbar-right">
           <SearchInput
             v-if="topbarSearch"
+            :key="topbarSearch.placeholder"
             ref="topbarSearchRef"
             v-model="topbarSearch.query"
             class="shell-topbar-search"
-            :autofocus="false"
+            :autofocus="!sidebarOpen"
             :placeholder="topbarSearch.placeholder"
             @keyup.enter="topbarSearch.onSubmit?.()"
           />

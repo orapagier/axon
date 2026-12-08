@@ -10,6 +10,7 @@ import { useHeaderSearch } from '../lib/headerSearch.js'
 
 const models = ref([])
 const modelSearch = ref('')
+const statusFilter = ref('all')
 
 useHeaderSearch('models', {
   query: modelSearch,
@@ -18,11 +19,18 @@ useHeaderSearch('models', {
 })
 const filteredModels = computed(() => {
   const q = modelSearch.value.trim().toLowerCase()
-  if (!q) return models.value
-  return models.value.filter(
-    (m) => m.name.toLowerCase().includes(q) || (m.role || '').toLowerCase().includes(q)
-  )
+  return models.value.filter(m => {
+    if (statusFilter.value === 'enabled' && m.enabled === false) return false
+    if (statusFilter.value === 'disabled' && m.enabled !== false) return false
+    if (statusFilter.value === 'errors' && !hasModelError(m)) return false
+    return !q || m.name.toLowerCase().includes(q) || (m.role || '').toLowerCase().includes(q)
+  })
 })
+
+function hasModelError(m) {
+  return m.consecutive_errors > 0 || m.status === 'unavailable' ||
+    (m.enabled === false && m.disabled_reason && m.disabled_reason !== 'manual')
+}
 const modalOpen = ref(false)
 const editing = ref(false)
 const form = ref({
@@ -366,6 +374,25 @@ onMounted(load)
         </template>
       </p>
       <div class="toolbar-actions">
+        <select
+          v-if="models.length"
+          v-model="statusFilter"
+          class="model-status-filter"
+          aria-label="Filter models by status"
+        >
+          <option value="all">
+            All models
+          </option>
+          <option value="enabled">
+            Enabled only
+          </option>
+          <option value="disabled">
+            Disabled only
+          </option>
+          <option value="errors">
+            With errors
+          </option>
+        </select>
         <button
           class="btn btn-ghost"
           :disabled="!models.length"
@@ -415,7 +442,7 @@ onMounted(load)
         No matching models
       </p>
       <p class="empty-hint">
-        Nothing matches "{{ modelSearch.trim() }}". Try a different term.
+        Try another status or search term.
       </p>
     </div>
 
@@ -720,6 +747,13 @@ onMounted(load)
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+
+.model-status-filter {
+  width: auto;
+  height: var(--btn-h);
+  margin: 0;
+  padding-block: 0;
 }
 
 .page-toolbar {

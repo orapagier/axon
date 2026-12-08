@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
+import { ref } from 'vue'
 import ModelsPage from '../src/pages/ModelsPage.vue'
+import { headerSearchFor } from '../src/lib/headerSearch.js'
 
 const api = vi.hoisted(() => ({
   get: vi.fn(),
@@ -21,6 +23,40 @@ const EXISTING_MODEL = {
   status: 'available',
   enabled: true,
 }
+
+it('combines model status with name or role search, including errors on disabled models', async () => {
+  api.get.mockResolvedValue({ models: [
+    EXISTING_MODEL,
+    { ...EXISTING_MODEL, name: 'legacy', enabled: undefined },
+    { ...EXISTING_MODEL, name: 'manual', enabled: false, disabled_reason: 'manual' },
+    { ...EXISTING_MODEL, name: 'parked', enabled: false, disabled_reason: 'timeout' },
+    { ...EXISTING_MODEL, name: 'retrying', consecutive_errors: 1, role: 'router' },
+    { ...EXISTING_MODEL, name: 'offline', status: 'unavailable' },
+    { ...EXISTING_MODEL, name: 'limited', status: 'rate_limited' },
+  ] })
+  const wrapper = mount(ModelsPage)
+  try {
+    await flushPromises()
+    const filter = wrapper.get('[aria-label="Filter models by status"]')
+    const names = () => wrapper.findAll('.model-row .row-title').map(row => row.text())
+    expect(names()).toHaveLength(7)
+    await filter.setValue('enabled')
+    expect(names()).toEqual(['my-gpt', 'legacy', 'retrying', 'offline', 'limited'])
+    await filter.setValue('disabled')
+    expect(names()).toEqual(['manual', 'parked'])
+    await filter.setValue('errors')
+    expect(names()).toEqual(['parked', 'retrying', 'offline'])
+    const search = headerSearchFor(ref('models')).value
+    search.query = 'ROUTER'
+    await wrapper.vm.$nextTick()
+    expect(names()).toEqual(['retrying'])
+    await filter.setValue('disabled')
+    expect(wrapper.text()).toContain('No matching models')
+  } finally {
+    wrapper.unmount()
+    api.get.mockReset()
+  }
+})
 
 describe('ModelsPage — API key secrecy', () => {
   let wrapper

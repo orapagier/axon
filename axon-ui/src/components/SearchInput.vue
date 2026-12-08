@@ -12,7 +12,9 @@ const model = defineModel({ type: String, default: '' })
 const inputRef = ref(null)
 
 onMounted(() => {
-  if (props.autofocus) inputRef.value?.focus()
+  if (props.autofocus && !document.querySelector('[aria-modal="true"]')) {
+    inputRef.value?.focus({ preventScroll: true })
+  }
 })
 
 defineExpose({ focus: () => inputRef.value?.focus() })

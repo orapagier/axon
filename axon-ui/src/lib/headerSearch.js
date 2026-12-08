@@ -1,4 +1,4 @@
-import { computed, onMounted, onUnmounted, reactive, unref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, toRaw, unref } from 'vue'
 
 // One search field lives in the shell topbar (App.vue). Each page that has
 // searchable content registers a scope while mounted, and the field binds to
@@ -19,7 +19,7 @@ export function useHeaderSearch(pageId, scope) {
     scopes[pageId] = scope
   })
   onUnmounted(() => {
-    if (scopes[pageId] === scope) delete scopes[pageId]
+    if (toRaw(scopes[pageId]) === scope) delete scopes[pageId]
   })
 }
 

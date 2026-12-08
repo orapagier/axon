@@ -1619,6 +1619,7 @@ label {
 }
 
 .shell-topbar .search-field {
+    --search-h: var(--btn-xs-h);
     margin-bottom: 0;
     flex: 0 1 300px;
     width: clamp(150px, 26vw, 300px);
@@ -2383,12 +2384,12 @@ textarea {
         padding-bottom: calc(var(--tabbar-h) + env(safe-area-inset-bottom));
     }
 
-    /* Keep navigation reachable when an empty chat composer receives autofocus. */
-    .app-shell:has(input:focus, textarea:focus:not(.chat-textarea:placeholder-shown), select:focus) .mobile-tabbar {
+    /* Keep navigation reachable when an empty search or chat field receives autofocus. */
+    .app-shell:has(input:focus:not(.shell-topbar-search input:placeholder-shown), textarea:focus:not(.chat-textarea:placeholder-shown), select:focus) .mobile-tabbar {
         display: none;
     }
 
-    .app-shell:has(input:focus, textarea:focus:not(.chat-textarea:placeholder-shown), select:focus) .main {
+    .app-shell:has(input:focus:not(.shell-topbar-search input:placeholder-shown), textarea:focus:not(.chat-textarea:placeholder-shown), select:focus) .main {
         padding-bottom: 0;
     }
 
