@@ -43,7 +43,7 @@ beforeEach(async () => {
   localStorage.clear()
   recordings.length = 0
   level = 0
-  playWakeAck.mockImplementation(started => { started(); return Promise.resolve(true) })
+  playWakeAck.mockResolvedValue(true)
   stopTrack = vi.fn()
   stream = { getTracks: () => [{ stop: stopTrack }] }
   vi.stubGlobal('MediaRecorder', Recorder)
@@ -57,7 +57,7 @@ beforeEach(async () => {
   createWakeWord.mockImplementation(({ onDetection, onState }) => {
     detect = onDetection
     listener = {
-      running: false, stream, analyser, chime: vi.fn(), startThinking() {}, stopThinking() {},
+      running: false, stream, analyser, speechRms: 0.008, chime: vi.fn(), startThinking() {}, stopThinking() {},
       start() { this.running = true; onState('listening') },
       stop() { this.running = false; onState('off') },
     }
@@ -87,9 +87,10 @@ async function speakThenPause() {
   await flushPromises()
 }
 
-it('captures immediately on detection, reuses the wake stream and sends a short command once', async () => {
+it('records on the wake stream after playback and sends a short command once', async () => {
   await enableWake()
   detect()
+  await flushPromises()
   expect(recordings[0].stream).toBe(listener.stream)
   expect(playWakeAck).toHaveBeenCalledOnce()
   expect(listener.chime).not.toHaveBeenCalled()
@@ -149,49 +150,57 @@ it.each(['backdrop', 'Escape'])('dismisses in-flight wake transcription via %s w
   expect(wrapper.find('.handsfree-overlay').exists()).toBe(false)
 })
 
-it('interrupts acknowledgment playback on speech onset, preserving the command in the same recording', async () => {
-  postForm.mockResolvedValue({ text: 'I’m listening. Open my chat.' })
+it('finishes the acknowledgment before opening the recorder, even with loud speaker bleed', async () => {
   let finish
-  playWakeAck.mockImplementation(started => {
-    expect(recordings[0].state).toBe('recording')
-    started()
-    return new Promise(resolve => { finish = resolve })
-  })
+  playWakeAck.mockImplementation(() => new Promise(resolve => { finish = resolve }))
   await enableWake()
-  detect()
   stopPrompt.mockClear()
-  level = 0.02
-  await vi.advanceTimersByTimeAsync(150)
-  expect(stopPrompt).toHaveBeenCalledOnce()
-  expect(recordings[0].state).toBe('recording')
+  detect()
+  detect()
+  level = 0.12
+  await vi.advanceTimersByTimeAsync(2600)
+  expect(wrapper.get('.handsfree-status').text()).toContain('speaking')
+  expect(playWakeAck).toHaveBeenCalledOnce()
+  expect(stopPrompt).not.toHaveBeenCalled()
+  expect(recordings).toHaveLength(0)
   finish(true)
-  level = 0
-  await vi.advanceTimersByTimeAsync(1500)
-  expect(wsSend).toHaveBeenCalledWith(expect.objectContaining({ task: 'Open my chat.' }))
+  await flushPromises()
+  expect(wrapper.get('.handsfree-status').text()).toContain('Listening')
+  expect(recordings).toHaveLength(1)
+  await speakThenPause()
+  expect(wsSend).toHaveBeenCalledWith(expect.objectContaining({ task: 'Yes' }))
 })
 
-it.each(['I am listening!', 'I’m…', 'Listening.'])('discards acknowledgment echo: %s', async text => {
-  postForm.mockResolvedValue({ text })
+it('does not start a late recording after dismissing an acknowledgment', async () => {
+  let finish
+  playWakeAck.mockImplementation(() => new Promise(resolve => { finish = resolve }))
   await enableWake()
   detect()
-  await speakThenPause()
-  expect(postForm).toHaveBeenCalledOnce()
-  expect(wsSend).not.toHaveBeenCalled()
+  await nextTick()
+  await wrapper.get('.handsfree-overlay').trigger('click')
+  finish(true)
+  await flushPromises()
+  expect(recordings).toHaveLength(0)
+  expect(wrapper.find('.handsfree-overlay').exists()).toBe(false)
 })
 
-it('preserves a user repeating the same words after playback has ended', async () => {
+it('ends the command when speech falls back to the room noise level', async () => {
+  await enableWake()
+  listener.speechRms = 0.022
+  detect()
+  await flushPromises()
+  level = 0.05
+  await vi.advanceTimersByTimeAsync(300)
+  level = 0.012
+  await vi.advanceTimersByTimeAsync(1500)
+  expect(postForm).toHaveBeenCalledOnce()
+  expect(wsSend).toHaveBeenCalledOnce()
+})
+
+it('preserves words spoken after the cue, including the acknowledgment itself', async () => {
   postForm.mockResolvedValue({ text: "I'm listening." })
   await enableWake()
   detect()
-  await vi.advanceTimersByTimeAsync(600)
   await speakThenPause()
   expect(wsSend).toHaveBeenCalledWith(expect.objectContaining({ task: "I'm listening." }))
-})
-
-it('keeps the acknowledgment words when they are part of the user’s sentence', async () => {
-  postForm.mockResolvedValue({ text: "I'm listening to music." })
-  await enableWake()
-  detect()
-  await speakThenPause()
-  expect(wsSend).toHaveBeenCalledWith(expect.objectContaining({ task: "I'm listening to music." }))
 })

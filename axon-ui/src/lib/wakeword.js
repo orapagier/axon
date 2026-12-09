@@ -5,6 +5,7 @@
 // served from /rustpotter/ (copies of rustpotter-worklet@3.0.3 dist files —
 // re-copy them if the npm package is ever upgraded).
 import { ScoreMode } from 'rustpotter-worklet'
+import { readLevel } from './audioLevel.js'
 import { openMicrophone } from './microphone.js'
 
 const ASSETS = {
@@ -93,6 +94,10 @@ export function createWakeWord({ onDetection, onState, onError }) {
   let source = null
   let node = null
   let analyser = null
+  // The lower fifth of the past four seconds estimates the room noise even
+  // when the last few samples contain the wake phrase itself.
+  const recentLevels = []
+  let levelTimer = null
   let running = false
   let thinkingTimer = null
   let thinkingAlt = false
@@ -156,6 +161,10 @@ export function createWakeWord({ onDetection, onState, onError }) {
       track.addEventListener('ended', interrupted, { signal })
       node.addEventListener('processorerror', interrupted, { signal })
       worker.addEventListener('error', interrupted, { signal })
+      levelTimer = setInterval(() => {
+        recentLevels.push(readLevel(analyser))
+        if (recentLevels.length > 32) recentLevels.shift()
+      }, 125)
       running = true
       onState('listening')
     } catch (err) {
@@ -166,6 +175,7 @@ export function createWakeWord({ onDetection, onState, onError }) {
   }
 
   function teardown() {
+    clearInterval(levelTimer)
     controller.abort()
     running = false
     try {
@@ -255,6 +265,11 @@ export function createWakeWord({ onDetection, onState, onError }) {
     chime,
     startThinking,
     stopThinking,
+    get speechRms() {
+      if (recentLevels.length < 8) return 0.008
+      const sorted = [...recentLevels].sort((a, b) => a - b)
+      return Math.max(0.003, sorted[Math.floor(sorted.length / 5)] * 1.8)
+    },
     get stream() {
       return stream
     },

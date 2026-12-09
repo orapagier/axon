@@ -9,7 +9,7 @@ import { renderMarkdown } from '../lib/markdown.js'
 import { hydrateSecureImages, onSecureLinkClick } from '../lib/secureFile.js'
 import { createWakeWord, wakeWordSupported, WakeEnrollmentRequired, FOLLOWUP_CAPTURE } from '../lib/wakeword.js'
 import { openMicrophone } from '../lib/microphone.js'
-import { playWakeAck, prefetchWakeAck, stopPrompt, withoutWakeAck } from '../lib/voiceprompts.js'
+import { playWakeAck, prefetchWakeAck, stopPrompt } from '../lib/voiceprompts.js'
 import { watchSpeech } from '../lib/speechCapture.js'
 import { buildTtsEnvelope, readLevel } from '../lib/audioLevel.js'
 import { loadVoiceTuning, saveVoiceTuning, VOICE_TUNING_RANGES, VOICE_TUNING_DEFAULTS } from '../lib/voiceTuning.js'
@@ -675,11 +675,7 @@ async function startRecording(mode = 'dictate') {
   let stream
   let context
   let cancelWatch
-  let ackStarted = false
-  let ackEndedAt = Infinity
-  let possibleAckEcho = false
   const release = () => {
-    if (mode === 'wake') stopPrompt()
     cancelWatch?.()
     clearInterval(recTimer)
     context?.close().catch(() => {})
@@ -724,7 +720,7 @@ async function startRecording(mode = 'dictate') {
         }
         return
       }
-      transcribe(blob, mode, version, possibleAckEcho)
+      transcribe(blob, mode, version)
     }
     let analyser = listener?.analyser
     if (context && context.state !== 'suspended') {
@@ -738,25 +734,15 @@ async function startRecording(mode = 'dictate') {
     recState.value = 'recording'
     recTimer = setInterval(() => { recSeconds.value++ }, 1000)
     if (mode === 'followup') listener.chime(true)
-    if (mode === 'wake') {
-      playWakeAck(() => { ackStarted = true }).catch(() => false).then(played => {
-        ackEndedAt = performance.now()
-        if (!played && version === captureVersion && recorder.state === 'recording') listener.chime()
-      })
-    }
     if (analyser) {
-      const options = mode === 'followup'
-        ? { ...FOLLOWUP_CAPTURE, noSpeechTicks: voiceTuning.value.followupTicks }
-        : {}
-      if (mode === 'followup') options.cueMs = 75
-      if (mode === 'wake') {
-        options.onSpeechStart = onsetAt => {
-          // Echo cancellation is requested on the wake stream. Account for
-          // residual speaker audio through the short acoustic tail as well.
-          possibleAckEcho = ackStarted && onsetAt <= ackEndedAt + 180
-          stopPrompt()
-        }
-      }
+      const options = {}
+      if (mode === 'wake') options.speechRms = wakeSpeechRms
+      if (mode === 'followup') Object.assign(options, {
+        ...FOLLOWUP_CAPTURE,
+        speechRms: Math.max(FOLLOWUP_CAPTURE.speechRms, wakeSpeechRms),
+        noSpeechTicks: voiceTuning.value.followupTicks,
+        cueMs: 75,
+      })
       // Explicit dictation stays available for manual stop on quiet inputs.
       if (mode === 'dictate') Object.assign(options, { noSpeechTicks: 150, maxMs: Infinity })
       cancelWatch = watchSpeech(analyser, hadSpeech => {
@@ -800,19 +786,18 @@ function uploadRecording(blob, signal) {
   return postForm('/audio/transcribe', fd, signal)
 }
 
-async function transcribe(blob, mode, version, possibleAckEcho) {
+async function transcribe(blob, mode, version) {
   recState.value = 'transcribing'
   transcription = new AbortController()
   try {
     const res = await uploadRecording(blob, transcription.signal)
     if (version !== captureVersion) return
-    const transcript = (res.text || '').trim()
-    const text = possibleAckEcho ? withoutWakeAck(transcript) : transcript
+    const text = (res.text || '').trim()
     if (res.error) {
       notifyBell(`Voice transcription failed: ${res.error}`, false)
       endHandsFree()
     } else if (!text) {
-      if (!transcript) toast('No speech detected in the recording.', false)
+      toast('No speech detected in the recording.', false)
       endHandsFree()
     } else if (mode === 'followup' && isReplyEcho(text)) {
       endHandsFree()
@@ -839,14 +824,15 @@ async function transcribe(blob, mode, version, possibleAckEcho) {
 
 // ── Wake word ("Hey Axon", rustpotter WASM) ─────────────────────────────────
 // On-device keyword spotting (see lib/wakeword.js) — no Web Speech API. While
-// enabled, one mic stream serves detection and recording. Detection starts the
-// recorder immediately. A short spoken acknowledgment yields to the talker.
+// enabled, one mic stream serves detection and recording. The command recorder
+// starts after the acknowledgment finishes playing.
 // When that spoken reply finishes naturally, follow-up mode briefly reopens
 // the mic so the next command needs no wake word (see startFollowupCapture).
 const wakeSupported = micSupported && wakeWordSupported
 const wakeEnabled = ref(false)
 const wakeState = ref('off') // 'off' | 'starting' | 'listening'
 let wake = null
+let wakeSpeechRms = 0.008
 
 const showEnrollWake = ref(false)
 function onWakeEnrolled() {
@@ -863,13 +849,13 @@ function onWakeEnrolled() {
 // transcript. Manual typing and push-to-talk (mic button) never set this —
 // only the two wake-triggered recording entry points do.
 const handsFreeActive = ref(false)
-const handsFreePhase = ref('listening') // 'listening' | 'thinking' | 'speaking'
+const handsFreePhase = ref('listening') // 'acknowledging' | 'listening' | 'thinking' | 'speaking'
 // Orb-core tap hold: the reply is paused and the follow-up/wake capture window
 // freezes, so one toggle holds whichever half of the exchange is live.
 const handsFreePaused = ref(false)
 // While held during a listening window: the capture was stopped, so a resume
 // reopens a fresh one rather than trying to un-stop a MediaRecorder.
-let listeningHeld = false
+let heldCaptureMode = null
 let followupTimer = null
 
 // The mic ('listening') feeds the orb the wake stream's own AnalyserNode
@@ -883,7 +869,7 @@ const orbAnalyser = computed(() =>
 const handsFreeStatusText = computed(() => {
   if (handsFreePaused.value) return 'Paused — tap the orb to resume'
   return (
-    { listening: 'Listening…', thinking: 'Thinking…', speaking: 'Axon is speaking…' }[handsFreePhase.value] || ''
+    { acknowledging: 'Axon is speaking…', listening: 'Listening…', thinking: 'Thinking…', speaking: 'Axon is speaking…' }[handsFreePhase.value] || ''
   )
 })
 
@@ -893,7 +879,7 @@ function endHandsFree() {
   followupTimer = null
   handsFreeActive.value = false
   handsFreePaused.value = false
-  listeningHeld = false
+  heldCaptureMode = null
   wake?.stopThinking()
   stopBargeMonitor()
   bargeCapture?.abort()
@@ -921,23 +907,30 @@ function pauseHandsFree() {
   if (followupTimer !== null) {
     clearTimeout(followupTimer)
     followupTimer = null
-    listeningHeld = true
+    heldCaptureMode = 'followup'
+  }
+  if (handsFreePhase.value === 'acknowledging') {
+    ++captureVersion
+    stopPrompt()
+    heldCaptureMode = 'wake'
   }
   handsFreePaused.value = true
   stopBargeMonitor()
   pauseReplyAudio() // no-op when nothing is playing
   if (recState.value === 'recording') {
     stopRecording(true) // discard — don't transcribe a half-spoken clip
-    listeningHeld = true
+    heldCaptureMode = 'followup'
   }
 }
 
 function resumeHandsFree() {
   handsFreePaused.value = false
   resumeReplyAudio()
-  if (listeningHeld) {
-    listeningHeld = false
-    startFollowupCapture() // reopen a fresh listening window (chime + raised bar)
+  if (heldCaptureMode) {
+    const mode = heldCaptureMode
+    heldCaptureMode = null
+    if (mode === 'wake') acknowledgeWake()
+    else startFollowupCapture()
   }
   if (handsFreePhase.value === 'speaking' && bargeOn() && !handsFreePaused.value && !bargeCapture) startBargeMonitor()
 }
@@ -955,10 +948,24 @@ function dismissHandsFree() {
 function onWakeDetected() {
   if (document.hidden || handsFreeActive.value || recState.value !== 'idle' ||
       disabled.value || speakingIdx.value >= 0 || !wake?.running) return
+  wakeSpeechRms = wake.speechRms
   handsFreeActive.value = true
-  handsFreePhase.value = 'listening'
   lastSpokenText = ''
-  startRecording('wake')
+  acknowledgeWake()
+}
+
+async function acknowledgeWake() {
+  const version = ++captureVersion
+  const listener = wake
+  const current = () => version === captureVersion && handsFreeActive.value && listener.running && wake === listener
+  handsFreePhase.value = 'acknowledging'
+  const played = await playWakeAck().catch(() => false)
+  if (!current()) return
+  if (!played) {
+    listener.chime()
+    await new Promise(resolve => setTimeout(resolve, 75))
+  }
+  if (current()) startRecording('wake')
 }
 
 async function startWake() {
@@ -1055,7 +1062,7 @@ function followupClear() {
 
 function startFollowupCapture() {
   if (handsFreePaused.value) {
-    listeningHeld = true
+    heldCaptureMode = 'followup'
     return
   }
   clearTimeout(followupTimer)

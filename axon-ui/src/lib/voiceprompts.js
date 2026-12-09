@@ -1,38 +1,27 @@
 import { postRaw } from './api.js'
 import { synthLocal } from './ttsLocal.js'
 
-// A distinctive phrase keeps short user answers such as "yes" unambiguous.
-const WAKE_ACK = "I'm listening."
+// "Uh-huh?" is pronounced as a word by both local and hosted voices.
+const WAKE_ACKS = ["I'm listening.", 'Uh-huh?', 'Yes?']
+const cachedUrls = new Map()
+const pending = new Set()
 
-let cachedUrl = null
-let prefetch = null
-
-// Strip the known phrase only from a recording with possible speaker bleed.
-// Keep the original spelling and punctuation of the rest of the command.
-export function withoutWakeAck(text) {
-  // An interruption can leave just the beginning or end of the cue.
-  if (/^\s*(?:i['’]?m|i am|listening)[.!?…]*\s*$/iu.test(text)) return ''
-  // Require a phrase boundary so that "I'm listening to music" stays intact.
-  return text.replace(/^\s*(?:i['’]?m|i am)\s+listening(?:\s*$|\s*[.,!?:;…—–-]+\s*)/iu, '').trim()
-}
-
-async function fetchWakeAck() {
-  let blob = await synthLocal(WAKE_ACK)
+async function fetchWakeAck(phrase) {
+  let blob = await synthLocal(phrase)
   if (!blob) {
-    const res = await postRaw('/audio/speech', { text: WAKE_ACK })
+    const res = await postRaw('/audio/speech', { text: phrase })
     if (!res.ok || !res.headers.get('content-type')?.startsWith('audio/')) return
     blob = await res.blob()
   }
-  if (blob.size) cachedUrl = URL.createObjectURL(blob)
+  if (blob.size) cachedUrls.set(phrase, URL.createObjectURL(blob))
 }
 
-// The wake listener warms the configured voice once. Retry a failed fetch
-// on the next wake while the browser voice covers this one.
 export function prefetchWakeAck() {
-  if (!cachedUrl && !prefetch) {
-    prefetch = fetchWakeAck().catch(() => {}).finally(() => { prefetch = null })
+  for (const phrase of WAKE_ACKS) {
+    if (cachedUrls.has(phrase) || pending.has(phrase)) continue
+    pending.add(phrase)
+    fetchWakeAck(phrase).catch(() => {}).finally(() => pending.delete(phrase))
   }
-  return prefetch
 }
 
 let activePrompt = null // { stop() } for the phrase currently coming out
@@ -46,7 +35,8 @@ export function stopPrompt() {
   if (p) p.stop()
 }
 
-function playCached(onPlaying) {
+function playCached(phrase) {
+  const cachedUrl = cachedUrls.get(phrase)
   if (!cachedUrl) return Promise.resolve(false)
   return new Promise((resolve) => {
     const el = new Audio(cachedUrl)
@@ -58,19 +48,23 @@ function playCached(onPlaying) {
       resolve(ok)
     }
     const handle = {
-      stop() {
+      stop(ok = true) {
         try {
           el.pause()
         } catch {
           // element already torn down — nothing to silence
         }
-        done(true)
+        done(ok)
       },
     }
     // The watchdog resolves even if the element never fires ended/error
     // and actually stops playback if the completion event never arrives.
-    watchdog = setTimeout(() => handle.stop(), 2500)
-    el.onplaying = onPlaying
+    watchdog = setTimeout(() => handle.stop(false), 5000)
+    el.onplaying = () => {
+      clearTimeout(watchdog)
+      const duration = Number.isFinite(el.duration) ? el.duration * 1000 : 5000
+      watchdog = setTimeout(() => handle.stop(), duration + 1000)
+    }
     el.onended = () => done(true)
     el.onerror = () => done(false)
     activePrompt = handle
@@ -78,13 +72,13 @@ function playCached(onPlaying) {
   })
 }
 
-function playSynthesis(onPlaying) {
+function playSynthesis(phrase) {
   if (typeof window === 'undefined' || (!window.speechSynthesis || typeof SpeechSynthesisUtterance === 'undefined')) {
     return Promise.resolve(false)
   }
   return new Promise((resolve) => {
     const synth = window.speechSynthesis
-    const u = new SpeechSynthesisUtterance(WAKE_ACK)
+    const u = new SpeechSynthesisUtterance(phrase)
     let watchdog = null
     const finish = (ok) => {
       clearTimeout(watchdog)
@@ -93,13 +87,16 @@ function playSynthesis(onPlaying) {
       resolve(ok)
     }
     const handle = {
-      stop() {
-        finish(true)
+      stop(ok = true) {
+        finish(ok)
         synth.cancel()
       },
     }
-    watchdog = setTimeout(() => handle.stop(), 2500)
-    u.onstart = onPlaying
+    watchdog = setTimeout(() => handle.stop(false), 5000)
+    u.onstart = () => {
+      clearTimeout(watchdog)
+      watchdog = setTimeout(() => handle.stop(), 5000)
+    }
     u.onend = () => finish(true)
     u.onerror = () => finish(false) // e.g. 'not-allowed' before any gesture
     activePrompt = handle
@@ -112,12 +109,12 @@ function playSynthesis(onPlaying) {
   })
 }
 
-// Recording is already running. Use an available voice immediately and let
-// prefetch finish in the background for the next wake.
-export async function playWakeAck(onPlaying) {
+// Resolve when the cue finishes so speaker audio stays out of the command.
+export async function playWakeAck() {
+  const phrase = WAKE_ACKS[Math.floor(Math.random() * WAKE_ACKS.length)]
   const seq = promptSeq
-  if (await playCached(onPlaying)) return true
+  if (await playCached(phrase)) return true
   if (seq !== promptSeq) return true
   prefetchWakeAck()
-  return playSynthesis(onPlaying)
+  return playSynthesis(phrase)
 }

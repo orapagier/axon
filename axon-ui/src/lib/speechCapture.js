@@ -3,7 +3,7 @@
 import { readLevel } from './audioLevel.js'
 
 export function watchSpeech(analyser, onDone, {
-  speechRms = 0.008, noSpeechTicks = 50, cueMs = 0, maxMs = 60000, onSpeechStart,
+  speechRms = 0.008, noSpeechTicks = 50, cueMs = 0, maxMs = 60000,
 } = {}) {
   const frameMs = 25
   const onset = []
@@ -16,7 +16,6 @@ export function watchSpeech(analyser, onDone, {
     if (readLevel(analyser) > speechRms) {
       onset.push(now)
       while (onset[0] < now - 225) onset.shift()
-      if (lastSpeech === null && onset.length >= 5) onSpeechStart?.(onset[0])
       if (lastSpeech !== null || onset.length >= 5) lastSpeech = now
     }
     const done = lastSpeech === null ? elapsed >= noSpeechTicks * 100 + cueMs : now - lastSpeech >= 1400

@@ -34,12 +34,7 @@ let raf = 0
 let ctx2d = null
 let t = 0
 let smoothed = 0
-const palettes = {
-  listening: { light: '#d9ffff', core: '#45f5ee', ring: '#508aff', halo: '#8054ff' },
-  thinking: { light: '#eee4ff', core: '#bd86ff', ring: '#8272ff', halo: '#497bff' },
-  speaking: { light: '#fff0fa', core: '#ff8dd6', ring: '#af76ff', halo: '#48d6ff' },
-}
-const pausedPalette = { light: '#dae7f9', core: '#a4b7d5', ring: '#8097bd', halo: '#596f9f' }
+let colors = { accent: '#4dabf7', glow: '#22d3ee', bg: '#0d1017' }
 
 function synthesizeLevel() {
   if (props.phase === 'speaking') {
@@ -86,7 +81,6 @@ function draw() {
   // margin, instead of clipping on the edges when the audio is loud.
   const baseR = Math.min(w, h) * 0.13
   const coreR = baseR * (1 + smoothed * 0.7)
-  const colors = props.paused ? pausedPalette : (palettes[props.phase] || palettes.listening)
 
   // Emphasized counter-rotating dashed rings — the gyroscope that reads as
   // active "processing". Brighter, thicker, faster, with a second ring spinning
@@ -95,7 +89,7 @@ function draw() {
   ctx2d.save()
   ctx2d.translate(cx, cy)
   ctx2d.rotate(spin)
-  ctx2d.strokeStyle = colors.ring
+  ctx2d.strokeStyle = colors.glow
   ctx2d.globalAlpha = 0.55
   ctx2d.lineWidth = 3
   ctx2d.setLineDash([16, 12])
@@ -106,7 +100,7 @@ function draw() {
   ctx2d.save()
   ctx2d.translate(cx, cy)
   ctx2d.rotate(-spin * 0.6)
-  ctx2d.strokeStyle = colors.halo
+  ctx2d.strokeStyle = colors.accent
   ctx2d.globalAlpha = 0.45
   ctx2d.lineWidth = 2
   ctx2d.setLineDash([4, 16])
@@ -121,24 +115,28 @@ function draw() {
   for (let i = 0; i < 3; i++) {
     const spread = baseR * (1.2 + i * 0.35) + smoothed * baseR * (0.7 + i * 0.4)
     ctx2d.beginPath()
-    ctx2d.strokeStyle = i === 0 ? colors.core : colors.ring
+    ctx2d.strokeStyle = i === 0 ? colors.accent : colors.glow
     ctx2d.globalAlpha = Math.max(0, 0.35 - i * 0.1) * (0.4 + smoothed)
     ctx2d.lineWidth = 2
     ctx2d.arc(cx, cy, spread, 0, Math.PI * 2)
     ctx2d.stroke()
   }
 
-  // An off-center highlight gives the pulsing core depth inside the cooler rings.
-  const grad = ctx2d.createRadialGradient(cx - coreR * 0.24, cy - coreR * 0.28, 0, cx, cy, coreR * 1.8)
-  grad.addColorStop(0, colors.light)
-  grad.addColorStop(0.22, colors.core)
-  grad.addColorStop(0.48, colors.ring)
-  grad.addColorStop(0.7, colors.halo + '80')
-  grad.addColorStop(1, colors.halo + '00')
+  // Core glow.
+  const grad = ctx2d.createRadialGradient(cx, cy, 0, cx, cy, coreR * 1.8)
+  grad.addColorStop(0, colors.glow)
+  grad.addColorStop(0.55, colors.accent)
+  grad.addColorStop(1, 'transparent')
   ctx2d.globalAlpha = 1
   ctx2d.fillStyle = grad
   ctx2d.beginPath()
   ctx2d.arc(cx, cy, coreR * 1.8, 0, Math.PI * 2)
+  ctx2d.fill()
+
+  ctx2d.fillStyle = colors.bg
+  ctx2d.globalAlpha = 0.85
+  ctx2d.beginPath()
+  ctx2d.arc(cx, cy, coreR * 0.55, 0, Math.PI * 2)
   ctx2d.fill()
 
   // Pause glyph over the resting core while held.
@@ -147,7 +145,7 @@ function draw() {
     const barH = baseR * 0.66
     const gap = baseR * 0.16
     ctx2d.globalAlpha = 0.92
-    ctx2d.fillStyle = '#122039'
+    ctx2d.fillStyle = colors.accent
     const top = cy - barH / 2
     const r = barW / 2
     for (const x of [cx - gap - barW, cx + gap]) {
@@ -159,6 +157,15 @@ function draw() {
   }
 
   raf = requestAnimationFrame(draw)
+}
+
+function readCssColors() {
+  const s = getComputedStyle(document.documentElement)
+  colors = {
+    accent: s.getPropertyValue('--accent').trim() || colors.accent,
+    glow: s.getPropertyValue('--accent-glow').trim() || colors.glow,
+    bg: s.getPropertyValue('--bg').trim() || colors.bg,
+  }
 }
 
 // Backing store sized for devicePixelRatio so the orb stays crisp; scale()
@@ -176,6 +183,7 @@ function setupCanvas() {
 }
 
 onMounted(() => {
+  readCssColors()
   setupCanvas()
   raf = requestAnimationFrame(draw)
 })
