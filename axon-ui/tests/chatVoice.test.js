@@ -2,6 +2,7 @@ import { mount, flushPromises } from '@vue/test-utils'
 import { nextTick, ref } from 'vue'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import ChatPage from '../src/pages/ChatPage.vue'
+import { synthLocal } from '../src/lib/ttsLocal.js'
 import { postForm } from '../src/lib/api.js'
 import { createWakeWord } from '../src/lib/wakeword.js'
 import { playWakeAck, stopPrompt } from '../src/lib/voiceprompts.js'
@@ -171,6 +172,22 @@ it('finishes the acknowledgment before opening the recorder, even with loud spea
   expect(wsSend).toHaveBeenCalledWith(expect.objectContaining({ task: 'Yes' }))
 })
 
+it('resumes after a held acknowledgment without saying it again', async () => {
+  let finish
+  playWakeAck.mockImplementation(() => new Promise(resolve => { finish = resolve }))
+  await enableWake()
+  detect()
+  await nextTick()
+  const orb = wrapper.get('.handsfree-orb-tap')
+  await orb.trigger('click')
+  finish(true)
+  await flushPromises()
+  expect(recordings).toHaveLength(0)
+  await orb.trigger('click')
+  expect(playWakeAck).toHaveBeenCalledOnce()
+  expect(recordings).toHaveLength(1)
+})
+
 it('does not start a late recording after dismissing an acknowledgment', async () => {
   let finish
   playWakeAck.mockImplementation(() => new Promise(resolve => { finish = resolve }))
@@ -203,4 +220,73 @@ it('preserves words spoken after the cue, including the acknowledgment itself', 
   detect()
   await speakThenPause()
   expect(wsSend).toHaveBeenCalledWith(expect.objectContaining({ task: "I'm listening." }))
+})
+
+it.each([
+  ['Hey Axon', false],
+  ['Change the subject', true],
+])('checks overlapping speech while the reply keeps playing: %s', async (transcript, interrupts) => {
+  const audio = []
+  vi.stubGlobal('Audio', class {
+    pause = vi.fn()
+    play = async () => { this.onplaying?.() }
+    constructor() { audio.push(this) }
+  })
+  synthLocal.mockResolvedValue(new Blob(['reply'], { type: 'audio/wav' }))
+  await wrapper.get('.btn-wake-tune').trigger('click')
+  const barge = wrapper.get('input[type="checkbox"]')
+  await barge.setValue(true)
+  await enableWake()
+  detect()
+  await speakThenPause()
+  const event = subscribe.mock.calls.at(-1)[0]
+  event({ type: 'token', run_id: 'voice', text: 'Hey Axon. Here is the second sentence.' })
+  event({ type: 'done', run_id: 'voice', full_text: 'Hey Axon. Here is the second sentence.' })
+  await flushPromises()
+  expect(audio).toHaveLength(1)
+  postForm.mockResolvedValue({ text: transcript })
+  level = 0.1
+  await vi.advanceTimersByTimeAsync(450)
+  expect(recordings).toHaveLength(2)
+  expect(audio[0].pause).not.toHaveBeenCalled()
+  detect()
+  audio[0].onended()
+  await flushPromises()
+  expect(audio).toHaveLength(2)
+  level = 0
+  await vi.advanceTimersByTimeAsync(1500)
+  await flushPromises()
+  expect(playWakeAck).toHaveBeenCalledOnce()
+  if (interrupts) {
+    expect(wsSend).toHaveBeenCalledWith(expect.objectContaining({ task: transcript }))
+    expect(audio[1].pause).toHaveBeenCalledOnce()
+  } else {
+    expect(wsSend).toHaveBeenCalledOnce()
+    expect(audio[1].pause).not.toHaveBeenCalled()
+    audio[1].onended()
+    await vi.advanceTimersByTimeAsync(300)
+    expect(wrapper.get('.handsfree-status').text()).toContain('Listening')
+  }
+})
+
+it('ignores a wake owned by another dashboard and releases its own turn on dismissal', async () => {
+  let granted = false
+  let ownership
+  navigator.locks = { request: vi.fn((name, options, claim) => {
+    ownership = Promise.resolve(claim(granted ? {} : null))
+    return ownership
+  }) }
+  await enableWake()
+  detect()
+  expect(playWakeAck).not.toHaveBeenCalled()
+  granted = true
+  detect()
+  await flushPromises()
+  expect(playWakeAck).toHaveBeenCalledOnce()
+  const released = vi.fn()
+  ownership.then(released)
+  expect(released).not.toHaveBeenCalled()
+  await wrapper.get('.handsfree-overlay').trigger('click')
+  await flushPromises()
+  expect(released).toHaveBeenCalledOnce()
 })

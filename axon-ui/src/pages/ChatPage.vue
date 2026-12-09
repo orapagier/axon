@@ -459,7 +459,7 @@ function handleWsEvent(ev) {
       disabled.value = false
       // If nothing can be spoken there's no read-aloud to end the exchange;
       // popups can come back right away.
-      if (!canSpeak || (!streamingSpeech && speakingIdx.value < 0 && followupTimer === null)) endHandsFree()
+      if (!canSpeak || (!streamingSpeech && speakingIdx.value < 0 && followupTimer === null && !bargeCapture && !heldCaptureMode)) endHandsFree()
       // Reconcile the sidebar: a brand-new thread now has a backend title, and
       // the active thread bubbles to the top by updated_at.
       loadConversations()
@@ -634,11 +634,11 @@ let lastSpokenText = ''
 
 // A follow-up can pick up the end of a reply. Match whole words in order
 // and preserve short answers ("yes", "no") and non-Latin commands.
-function isReplyEcho(text, reference = lastSpokenText) {
+function isReplyEcho(text, reference = lastSpokenText, minWords = 3) {
   const words = value => String(value).toLowerCase().match(/[\p{L}\p{M}\p{N}]+/gu) || []
   const heard = words(text)
   const reply = words(reference || '')
-  if (heard.length < 3) return false
+  if (heard.length < minWords) return false
   return reply.some((_, i) => heard.every((word, j) => reply[i + j] === word))
 }
 
@@ -855,6 +855,7 @@ const handsFreePhase = ref('listening') // 'acknowledging' | 'listening' | 'thin
 const handsFreePaused = ref(false)
 // While held during a listening window: the capture was stopped, so a resume
 // reopens a fresh one rather than trying to un-stop a MediaRecorder.
+let releaseWakeTurn = null
 let heldCaptureMode = null
 let followupTimer = null
 
@@ -878,6 +879,8 @@ function endHandsFree() {
   clearTimeout(followupTimer)
   followupTimer = null
   handsFreeActive.value = false
+  releaseWakeTurn?.()
+  releaseWakeTurn = null
   handsFreePaused.value = false
   heldCaptureMode = null
   wake?.stopThinking()
@@ -901,18 +904,13 @@ function toggleHandsFreePause() {
 }
 
 function pauseHandsFree() {
-  if (bargeCapture) handsFreePhase.value = 'speaking'
+  if (bargeCapture && followupClear()) heldCaptureMode = 'followup'
   bargeCapture?.abort()
   bargeCapture = null
   if (followupTimer !== null) {
     clearTimeout(followupTimer)
     followupTimer = null
     heldCaptureMode = 'followup'
-  }
-  if (handsFreePhase.value === 'acknowledging') {
-    ++captureVersion
-    stopPrompt()
-    heldCaptureMode = 'wake'
   }
   handsFreePaused.value = true
   stopBargeMonitor()
@@ -929,7 +927,7 @@ function resumeHandsFree() {
   if (heldCaptureMode) {
     const mode = heldCaptureMode
     heldCaptureMode = null
-    if (mode === 'wake') acknowledgeWake()
+    if (mode === 'wake') startRecording('wake')
     else startFollowupCapture()
   }
   if (handsFreePhase.value === 'speaking' && bargeOn() && !handsFreePaused.value && !bargeCapture) startBargeMonitor()
@@ -945,16 +943,37 @@ function dismissHandsFree() {
   else stopSpeaking()
 }
 
+function canAcceptWake() {
+  return wake?.running && !document.hidden && !handsFreeActive.value &&
+    recState.value === 'idle' && !disabled.value && speakingIdx.value < 0
+}
+
 function onWakeDetected() {
-  if (document.hidden || handsFreeActive.value || recState.value !== 'idle' ||
-      disabled.value || speakingIdx.value >= 0 || !wake?.running) return
+  if (!canAcceptWake()) return
+  if (!navigator.locks) {
+    beginWakeTurn()
+    return
+  }
+  // Visible dashboard windows share a microphone. Only one may answer a wake,
+  // including wakes picked up from its speakers before the exchange is over.
+  const listener = wake
+  const version = captureVersion
+  navigator.locks.request('axon-hands-free-turn', { ifAvailable: true }, lock => {
+    if (!lock || wake !== listener || version !== captureVersion || !canAcceptWake()) return
+    return new Promise(resolve => {
+      releaseWakeTurn = resolve
+      beginWakeTurn()
+    })
+  }).catch(() => {
+    // Storage restrictions can disable Web Locks even when the API exists.
+    if (wake === listener && version === captureVersion && canAcceptWake()) beginWakeTurn()
+  })
+}
+
+async function beginWakeTurn() {
   wakeSpeechRms = wake.speechRms
   handsFreeActive.value = true
   lastSpokenText = ''
-  acknowledgeWake()
-}
-
-async function acknowledgeWake() {
   const version = ++captureVersion
   const listener = wake
   const current = () => version === captureVersion && handsFreeActive.value && listener.running && wake === listener
@@ -965,7 +984,9 @@ async function acknowledgeWake() {
     listener.chime()
     await new Promise(resolve => setTimeout(resolve, 75))
   }
-  if (current()) startRecording('wake')
+  if (!current()) return
+  if (handsFreePaused.value) heldCaptureMode = 'wake'
+  else startRecording('wake')
 }
 
 async function startWake() {
@@ -1061,6 +1082,9 @@ function followupClear() {
 }
 
 function startFollowupCapture() {
+  // An overlap recorded near the end of the reply gets first chance to become
+  // the next command. Its completion reopens follow-up if it was only echo.
+  if (bargeCapture) return
   if (handsFreePaused.value) {
     heldCaptureMode = 'followup'
     return
@@ -1076,15 +1100,9 @@ function startFollowupCapture() {
 }
 
 // ── Barge-in (talk over a reply to interrupt it) ─────────────────────────────
-// Unlike the Android client this is NOT headset-gated: the hands-free mic is
-// opened with the browser's echo cancellation on (see wakeword.js), which
-// largely subtracts the reply's own audio out of the capture — so a loudness
-// trigger on the mic analyser can fire on the user without the reply tripping
-// it, even on speakers. It's still best with headphones. Safety net either way:
-// a trigger pauses the reply and only commits if real words come back (a cough
-// or leaked echo transcribes to nothing → resume). Off by default (toggle in
-// the tuning panel).
-const BARGE_ONSET_TICKS = 2 // ~120ms of loud mic (60ms ticks) before pausing
+// Keep playing while checking the echo-cancelled mic. Speaker leakage can
+// cross the loudness threshold repeatedly during a single reply.
+const BARGE_ONSET_TICKS = 2 // ~120ms of loud mic before checking for speech
 let bargeTimer = null
 let bargeCapture = null
 
@@ -1113,7 +1131,7 @@ function resumeReplyAudio() {
 }
 
 function startBargeMonitor() {
-  if (bargeTimer || !bargeOn() || !wake?.analyser) return
+  if (bargeTimer || bargeCapture || !bargeOn() || !wake?.analyser) return
   const analyser = wake.analyser
   const onset = voiceTuning.value.bargeOnsetLevel / 1000
   let loud = 0
@@ -1134,10 +1152,8 @@ function stopBargeMonitor() {
 }
 
 // Record a short clip from the wake mic (echo-cancelled) until the user stops,
-// transcribe it, and return the words — or '' when it was a cough / leaked echo
-// / nothing (so the caller resumes the reply instead of interrupting it). Its
-// own MediaRecorder + silence watch, separate from the push-to-talk state
-// machine, so it never sends on its own.
+// and check the transcript for reply echo. This recorder is independent of
+// push-to-talk and never sends a command itself.
 async function captureBargeClip(signal) {
   const stream = wake?.stream
   const analyser = wake?.analyser
@@ -1166,7 +1182,8 @@ async function captureBargeClip(signal) {
   if (!blob.size) return ''
   const res = await uploadRecording(blob, signal)
   const text = (res.text || '').trim()
-  return res.error || isReplyEcho(text, streamingSpeech?.full || lastSpokenText) ? '' : text
+  const reply = streamingSpeech?.full || readAloudSpeech?.full || lastSpokenText
+  return res.error || isReplyEcho(text, reply, 1) ? '' : text
 }
 
 async function onBargeTrigger() {
@@ -1174,18 +1191,15 @@ async function onBargeTrigger() {
   const capture = new AbortController()
   bargeCapture = capture
   stopBargeMonitor()
-  pauseReplyAudio() // silence the reply so the capture isn't fighting it
-  // Flip the orb to LISTENING for the capture — in this phase it reads the mic
-  // analyser directly, so it's reactive to your voice, not a frozen SPEAKING.
-  handsFreePhase.value = 'listening'
+  // A stalled overlap transcription must eventually release the follow-up mic.
+  const timeout = setTimeout(() => capture.abort(), 15000)
   const text = await captureBargeClip(capture.signal).catch(() => '')
-  if (capture.signal.aborted) return
+  clearTimeout(timeout)
+  if (bargeCapture !== capture) return
   bargeCapture = null
-  if (!text) {
-    // Cough / leaked echo / nothing — resume the reply and keep listening.
-    resumeReplyAudio()
-    handsFreePhase.value = 'speaking'
-    if (handsFreeActive.value) startBargeMonitor()
+  if (!text || capture.signal.aborted) {
+    if (handsFreePhase.value === 'speaking') startBargeMonitor()
+    else if (followupClear()) startFollowupCapture()
     return
   }
   // Real interruption: it IS the next command. Abandon the interrupted run so
@@ -1563,14 +1577,14 @@ class StreamingSpeech {
     this.curAudio = null
     this.curUrl = null
     this.fetchAbort = null
-    this.paused = false // barge hold — no new sentence starts; current one resumes in place
+    this.paused = false // orb hold — no new sentence starts; current one resumes in place
   }
 
   hasContent() {
     return this.full.trim().length > 0
   }
 
-  // Barge hold: pause the sentence in progress (a browser <audio> resumes from
+  // Orb hold: pause the sentence in progress (a browser <audio> resumes from
   // where it paused, so unlike the Android client this can resume mid-sentence)
   // and don't start the next one. Newly-synthesized sentences keep queuing.
   pauseAudio() {

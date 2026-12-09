@@ -1103,9 +1103,13 @@ async fn speak_piper(cfg: &TtsConfig, input: &str) -> anyhow::Result<SpeechAudio
             idle,
         )?);
     }
-    let w = slot.as_mut().expect("worker just ensured");
+    // A disconnected HTTP client can cancel this future mid-frame. Keep the
+    // worker out of the reusable slot until its entire reply has been read,
+    // or the next sentence could receive an earlier wake acknowledgment.
+    let mut w = slot.take().expect("worker just ensured");
     w.idle = idle;
-    let result = tokio::time::timeout(WORKER_REPLY_TIMEOUT, worker_round_trip(w, input, speed))
+    let reply = worker_round_trip(&mut w, input, speed);
+    let result = tokio::time::timeout(WORKER_REPLY_TIMEOUT, reply)
         .await
         .unwrap_or_else(|_| {
             Err(anyhow::anyhow!(
@@ -1124,9 +1128,7 @@ async fn speak_piper(cfg: &TtsConfig, input: &str) -> anyhow::Result<SpeechAudio
         Err(e) => {
             // A synthesis error *message* leaves the pipe in sync, but a
             // timeout or I/O error may not — always start clean next time.
-            if let Some(dead) = slot.take() {
-                dead.shutdown();
-            }
+            w.shutdown();
             Err(e)
         }
     }
